@@ -1,0 +1,95 @@
+name: Publish streamed desktop image
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to package
+        required: true
+        type: string
+concurrency:
+  group: desktop-image-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SPEECH_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SPEECH_TAG }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Validate release and obtain the release's packages
+        run: |
+          set -euo pipefail
+          node scripts/version.mjs --check
+          test "$SPEECH_TAG" = "v$(node -p 'require("./package.json").version')"
+          gh release view "$SPEECH_TAG" --json isDraft,isPrerelease > release-info.json
+          python3 -c 'import json; assert not json.load(open("release-info.json"))["isDraft"], "Draft releases cannot publish images"'
+          mkdir assets
+          gh release download "$SPEECH_TAG" --pattern '*amd64.deb' --pattern 'open-speech-server-Linux.tar.gz' --dir assets
+          echo "SPEECH_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Build from the released DEB and headless executable
+        run: |
+          speech_deb=$(find assets -maxdepth 1 -name '*amd64.deb' -print -quit)
+          bash scripts/build-desktop-container.sh "$speech_deb" assets/open-speech-server-Linux.tar.gz "speech-desktop:${SPEECH_TAG#v}" "${SPEECH_TAG#v}"
+      - name: Test graphical app, stream, health and idle memory
+        run: bash packaging/docker/test-container.sh "speech-desktop:${SPEECH_TAG#v}" /usr/bin/open-speech-studio docker-test
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push the tested version
+        run: |
+          docker tag "speech-desktop:${SPEECH_TAG#v}" "$SPEECH_IMAGE:${SPEECH_TAG#v}"
+          docker push "$SPEECH_IMAGE:${SPEECH_TAG#v}"
+          speech_digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$SPEECH_IMAGE:${SPEECH_TAG#v}")
+          echo "SPEECH_DIGEST=${speech_digest#*@}" >> "$GITHUB_ENV"
+      - uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.SPEECH_IMAGE }}@${{ env.SPEECH_DIGEST }}
+          format: spdx-json
+          output-file: assets/desktop-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign and verify the image
+        run: |
+          cosign sign --yes "$SPEECH_IMAGE@$SPEECH_DIGEST"
+          cosign verify --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/desktop-image.yml@$GITHUB_REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$SPEECH_IMAGE@$SPEECH_DIGEST"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.SPEECH_IMAGE }}
+          subject-digest: ${{ env.SPEECH_DIGEST }}
+          push-to-registry: true
+      - uses: actions/attest-sbom@v2
+        with:
+          subject-name: ${{ env.SPEECH_IMAGE }}
+          subject-digest: ${{ env.SPEECH_DIGEST }}
+          sbom-path: assets/desktop-sbom.spdx.json
+          push-to-registry: true
+      - name: Advance latest only after signing and attestations
+        run: |
+          if [ "$(jq -r .isPrerelease release-info.json)" = false ]; then
+            docker tag "$SPEECH_IMAGE:${SPEECH_TAG#v}" "$SPEECH_IMAGE:latest"
+            docker push "$SPEECH_IMAGE:latest"
+          fi
+          printf 'Image: %s:%s@%s\nIdle memory: %s\n' "$SPEECH_IMAGE" "${SPEECH_TAG#v}" "$SPEECH_DIGEST" "$(cat docker-test/memory.txt)" > assets/desktop-image.txt
+          gh release upload "$SPEECH_TAG" assets/desktop-sbom.spdx.json assets/desktop-image.txt --clobber
+          cat assets/desktop-image.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: desktop-image-proof
+          path: docker-test/

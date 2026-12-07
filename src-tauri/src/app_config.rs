@@ -69,6 +69,7 @@ fn cache() -> &'static Arc<Mutex<Option<CachedConfig>>> {
 
 #[tauri::command]
 pub async fn get_app_config<R: Runtime>(app: AppHandle<R>) -> Result<AppConfig, String> {
+    if crate::settings::managed_mode() { return Err("Account service discovery is disabled in managed mode".into()); }
     let cached = resolve(&app).await?;
     Ok(cached.config)
 }

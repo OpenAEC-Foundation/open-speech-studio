@@ -1,9 +1,9 @@
 // Local text-to-speech via Piper (https://github.com/rhasspy/piper).
 //
 // Piper is a fast, fully-local neural TTS that runs on CPU. Each voice is a
-// small ONNX model (~20-60 MB). We download the Piper binary once and the
-// selected voices on demand, then synthesize by piping text through the
-// piper executable, which returns a WAV file. No Python, GPU or server.
+// small ONNX model (~20-60 MB). A modern local Piper executable can be
+// configured with OPEN_SPEECH_PIPER_BIN; legacy Windows voices can also use
+// the automatic binary installer. Synthesis returns WAV bytes without a server.
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Runtime};
@@ -59,6 +59,11 @@ fn voices_dir() -> Result<std::path::PathBuf, String> {
 
 /// Locate the extracted piper executable, if present.
 fn piper_exe() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("OPEN_SPEECH_PIPER_BIN") {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() { return Some(path); }
+        return None;
+    }
     let base = piper_dir().ok()?.join("bin");
     let exe = if cfg!(windows) { "piper.exe" } else { "piper" };
     // The release zip extracts to a top-level `piper/` folder.
@@ -131,10 +136,10 @@ async fn ensure_binary<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), Stri
     if cfg!(target_os = "macos") {
         // The upstream macOS archives are x86_64-only and ship without the
         // libraries the executable links against, so they cannot start.
-        return Err("Text-to-speech is not available on macOS yet: Piper has no working macOS build.".into());
+        return Err("Install piper-tts==1.8.0 in a Python environment and set OPEN_SPEECH_PIPER_BIN to its piper executable before launching the app (see docs/headless.md).".into());
     }
     if !cfg!(windows) {
-        return Err("Automatic Piper download is only wired up for Windows here.".into());
+        return Err("Configure OPEN_SPEECH_PIPER_BIN with a local Piper executable; see docs/headless.md for the Python installation command.".into());
     }
 
     let _ = app.emit("tts-download-start", crate::DownloadStart {
@@ -228,6 +233,7 @@ pub async fn tts_download_voice<R: Runtime>(
     app: tauri::AppHandle<R>,
     voice_id: String,
 ) -> Result<(), String> {
+    if crate::settings::managed_mode() { return Err("Voice downloads are disabled in managed mode; install a voice and runtime in the deployment image".into()); }
     let def = voice_def(&voice_id).ok_or("Unknown voice")?;
     ensure_binary(&app).await?;
 
@@ -269,17 +275,7 @@ pub async fn tts_delete_voice(voice_id: String) -> Result<(), String> {
 
 // ── Synthesis ──────────────────────────────────────────────
 
-/// Per-voice synthesis options. All optional; sensible Piper defaults apply.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TtsOptions {
-    /// Speaking rate. 1.0 = normal, >1 slower, <1 faster (Piper length_scale).
-    pub speed: Option<f32>,
-    /// Expressiveness / variation (Piper noise_scale, default 0.667).
-    pub expressiveness: Option<f32>,
-    /// Pause between sentences in seconds (Piper sentence_silence, default 0.2).
-    pub sentence_pause: Option<f32>,
-}
+pub use speech_core::tts::TtsOptions;
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn tts_speak<R: Runtime>(
@@ -288,73 +284,17 @@ pub async fn tts_speak<R: Runtime>(
     voice: Option<String>,
     options: Option<TtsOptions>,
 ) -> Result<Vec<u8>, String> {
-    let voice_id = voice.unwrap_or_else(|| "en_US-amy-medium".to_string());
-    let def = voice_def(&voice_id).ok_or("Unknown voice")?;
-    if !is_voice_downloaded(def.id) {
-        return Err("Voice not downloaded yet".into());
-    }
-    let exe = piper_exe().ok_or("Piper is not installed")?;
-    let exe_dir = exe.parent().ok_or("Bad piper path")?.to_path_buf();
-    let model = voice_onnx(def.id)?;
-
-    // Unique temp output so concurrent calls don't clash.
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let out_wav = std::env::temp_dir().join(format!("oss_tts_{}.wav", stamp));
-    let out_str = out_wav.to_string_lossy().to_string();
-    let model_str = model.to_string_lossy().to_string();
-
-    // Build optional tuning flags (clamped to sane ranges).
-    let opts = options.unwrap_or_default();
-    let mut extra: Vec<String> = Vec::new();
-    if let Some(s) = opts.speed {
-        extra.push("--length_scale".into());
-        extra.push(format!("{:.3}", s.clamp(0.3, 3.0)));
-    }
-    if let Some(e) = opts.expressiveness {
-        extra.push("--noise_scale".into());
-        extra.push(format!("{:.3}", e.clamp(0.0, 1.5)));
-    }
-    if let Some(p) = opts.sentence_pause {
-        extra.push("--sentence_silence".into());
-        extra.push(format!("{:.3}", p.clamp(0.0, 2.0)));
-    }
-
-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut cmd = Command::new(&exe);
-        cmd.args(["--model", &model_str, "--output_file", &out_str]);
-        cmd.args(&extra);
-        cmd.current_dir(&exe_dir); // so espeak-ng-data is found next to the exe
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::null());
-        cmd.stderr(Stdio::piped());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000u32);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| format!("Failed to run Piper: {}", e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        }
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(format!("Piper failed: {}", String::from_utf8_lossy(&output.stderr)));
-        }
-        let bytes = std::fs::read(&out_wav).map_err(|e| format!("Cannot read output: {}", e))?;
-        let _ = std::fs::remove_file(&out_wav);
-        Ok(bytes)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(result)
+    let settings = crate::settings::load_settings().map_err(|e| e.to_string())?;
+    let voice_id = voice.unwrap_or(settings.tts_voice);
+    let def = voice_def(&voice_id).ok_or("Select a Piper voice in Text to Speech")?;
+    if !is_voice_downloaded(def.id) { return Err("Voice not downloaded yet".into()); }
+    let exe = piper_exe().ok_or("Piper is not installed")?.canonicalize().map_err(|e| e.to_string())?;
+    let model = voice_onnx(def.id)?.canonicalize().map_err(|e| e.to_string())?;
+    let dictionary = crate::dictionary::load_dictionary().map_err(|e| e.to_string())?;
+    let config = speech_core::tts::PiperConfig { binary: exe, model, language: voice_id };
+    tokio::task::spawn_blocking(move || {
+        speech_core::tts::synthesize(&config, &text, &dictionary, &options.unwrap_or_default(), std::time::Duration::from_secs(120))
+    }).await.map_err(|e| e.to_string())?
 }
 
 // ── Process monitor (still handy for checking memory use) ──

@@ -1,0 +1,17 @@
+[package]
+name = "speech-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "C ABI for the headless Open Speech Studio core"
+
+[lib]
+name = "speech_studio"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+speech-core = { path = "../speech-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"

@@ -1,4 +1,8 @@
+import aecTermRules from "../../resources/aec-terminology.json";
+import { normalizeAec, replaceDictionary } from "./terminology";
+import aecTermsText from "../../resources/aec-terms.txt?raw";
 export interface Settings {
+  managed_mode?: boolean;
   language: string;
   ui_language: string;
   model_name: string;
@@ -16,16 +20,18 @@ export interface Settings {
   file_confirm_actions: boolean;
   audio_feedback: boolean;
   // v0.7 new fields
-  incremental_interval?: number;
-  max_parallel_workers?: number;
-  auto_correction_llm?: boolean;
-  meeting_save_directory?: string;
+  incremental_interval_secs?: number;
+  max_workers?: number;
+  auto_correct?: boolean;
+  meeting_save_dir?: string;
   speaker_diarization?: boolean;
   floating_indicator?: boolean;
   sound_pack?: string;
   sound_volume?: number;
   remote_server_enabled?: boolean;
-  // TTS (Higgs Audio v3, local server)
+  check_updates_enabled?: boolean;
+  browser_speech_enabled?: boolean;
+  // Local Piper TTS
   tts_enabled?: boolean;
   tts_server_url?: string;
   tts_voice?: string;
@@ -46,14 +52,20 @@ export interface ModelInfo {
 }
 
 export interface TranscriptionResult {
+  segments?: import("./subtitles").TimedSegment[] | null;
+  media_duration_ms?: number | null;
+  timing_warning?: string | null;
   text: string;
   original_text?: string;
+  repetition_warning?: boolean;
   language: string;
   duration_ms: number;
 }
 
 export interface Dictionary {
   words: Record<string, string | null>;
+  pronunciations?: Record<string, string>;
+  aec_terms_enabled?: boolean;
 }
 
 export interface ProcessInfo {
@@ -137,14 +149,17 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 
 const tauriApi = {
   getSettings: () => tauriInvoke<Settings>("get_settings"),
+  getStartupFile: () => tauriInvoke<string | null>("get_startup_file"),
   saveSettings: (settings: Settings) => tauriInvoke<void>("save_settings", { newSettings: settings }),
   getAvailableModels: () => tauriInvoke<ModelInfo[]>("get_available_models"),
   downloadModel: (modelName: string) => tauriInvoke<string>("download_model", { modelName }),
   deleteModel: (modelName: string) => tauriInvoke<void>("delete_model", { modelName }),
   loadModel: (modelPath: string) => tauriInvoke<void>("load_model", { modelPath }),
-  startRecording: (systemAudio?: boolean) =>
-    tauriInvoke<void>("start_recording", { systemAudio: systemAudio ?? false }),
+  startRecording: (systemAudio?: boolean, inputDevice?: string) =>
+    tauriInvoke<void>("start_recording", { systemAudio: systemAudio ?? false, inputDevice: inputDevice ?? null }),
   stopRecording: () => tauriInvoke<TranscriptionResult>("stop_recording"),
+  captureRecordingSegment: () => tauriInvoke<TranscriptionResult>("capture_recording_segment"),
+  getRecordingCaptureStatus: () => tauriInvoke<{ recording: boolean; buffered_samples: number; overflowed: boolean; error?: string | null }>("get_recording_capture_status"),
   getRecordingStatus: () => tauriInvoke<boolean>("get_recording_status"),
   startDictation: () => tauriInvoke<string>("start_dictation"),
   stopDictationSync: () => tauriInvoke<TranscriptionResult>("stop_dictation_sync"),
@@ -155,9 +170,10 @@ const tauriApi = {
   pollChunkResults: () => tauriInvoke<Array<[string, number, string, number]>>("poll_chunk_results"),
   initJobQueue: () => tauriInvoke<void>("init_job_queue"),
   getDictionary: () => tauriInvoke<Dictionary>("get_dictionary"),
+  addAecDictionaryTerms: () => tauriInvoke<Dictionary>("add_aec_dictionary_terms"),
   saveDictionary: (dict: Dictionary) => tauriInvoke<void>("save_dictionary", { dict }),
-  addDictionaryWord: (word: string, replacement: string | null) =>
-    tauriInvoke<void>("add_dictionary_word", { word, replacement }),
+  addDictionaryWord: (word: string, replacement: string | null, pronunciation?: string) =>
+    tauriInvoke<void>("add_dictionary_word", { word, replacement, pronunciation: pronunciation ?? null }),
   removeDictionaryWord: (word: string) => tauriInvoke<void>("remove_dictionary_word", { word }),
   getAudioDevices: () => tauriInvoke<string[]>("get_audio_devices"),
   getOutputDevices: () => tauriInvoke<string[]>("get_output_devices"),
@@ -232,7 +248,16 @@ const DICT_KEY = "oss_dictionary";
 function loadLocalSettings(): Settings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const saved = JSON.parse(raw);
+      for (const [oldKey, newKey] of Object.entries({ auto_correction_llm: "auto_correct", incremental_interval: "incremental_interval_secs", max_parallel_workers: "max_workers", meeting_save_directory: "meeting_save_dir" })) {
+        if (!(newKey in saved) && oldKey in saved) saved[newKey] = saved[oldKey];
+        delete saved[oldKey];
+      }
+      saved.auto_correct = false;
+      saved.speaker_diarization = false;
+      return saved;
+    }
   } catch (_) {}
   return {
     language: "nl",
@@ -257,12 +282,21 @@ function saveLocalSettings(s: Settings) {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
 }
 
+function addDefaultAecTerms(dict: Dictionary): Dictionary {
+  const words = { ...dict.words };
+  for (const line of aecTermsText.split("\n")) {
+    const term = line.trim();
+    if (term && !term.startsWith("#") && !Object.prototype.hasOwnProperty.call(words, term)) words[term] = null;
+  }
+  return { ...dict, words };
+}
+
 function loadLocalDictionary(): Dictionary {
   try {
     const raw = localStorage.getItem(DICT_KEY);
     if (raw) return JSON.parse(raw);
   } catch (_) {}
-  return { words: {} };
+  return addDefaultAecTerms({ words: {} });
 }
 
 function saveLocalDictionary(d: Dictionary) {
@@ -279,6 +313,10 @@ let micAudioCtx: AudioContext | null = null;
 let pcmBuffers: Float32Array[] = [];
 let scriptNode: ScriptProcessorNode | null = null;
 let isServerRecording = false;
+let recordingStarting = false;
+let recordingFinishing = false;
+let browserBufferOverflow = false;
+let serverSegmentBusy = false;
 
 // Web Speech API state (fallback)
 let recognition: any = null;
@@ -294,14 +332,8 @@ export function isBrowserMode(): boolean {
 }
 
 function applyDictionary(text: string): string {
-  let result = text;
-  for (const [word, replacement] of Object.entries(currentDict.words)) {
-    if (replacement) {
-      const regex = new RegExp(`\\b${word}\\b`, "gi");
-      result = result.replace(regex, replacement);
-    }
-  }
-  return result;
+  const canonical = currentDict.aec_terms_enabled === false ? text : normalizeAec(text, aecTermRules);
+  return replaceDictionary(canonical, currentDict.words);
 }
 
 function getSpeechLang(lang: string): string {
@@ -314,13 +346,22 @@ function getSpeechLang(lang: string): string {
 
 // ─── Start mic + analyser (shared for both modes) ────────────
 
-async function startMic() {
-  micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  micAudioCtx = new AudioContext();
-  const source = micAudioCtx.createMediaStreamSource(micStream);
-  micAnalyser = micAudioCtx.createAnalyser();
-  micAnalyser.fftSize = 256;
-  source.connect(micAnalyser);
+async function startMic(inputDevice?: string) {
+  let audio: boolean | MediaTrackConstraints = true;
+  if (inputDevice && inputDevice !== "default") {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const device = devices.find(d => d.kind === "audioinput" && (d.label === inputDevice || d.deviceId === inputDevice));
+    if (!device) throw new Error(t("micTest.deviceUnavailable"));
+    audio = { deviceId: { exact: device.deviceId } };
+  }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio });
+    micAudioCtx = new AudioContext();
+    const source = micAudioCtx.createMediaStreamSource(micStream);
+    micAnalyser = micAudioCtx.createAnalyser();
+    micAnalyser.fftSize = 256;
+    source.connect(micAnalyser);
+  } catch (error) { stopMic(); throw error; }
 }
 
 function stopMic() {
@@ -337,9 +378,10 @@ function stopMic() {
 
 // ─── Server-based recording (local Whisper) ──────────────────
 
-async function startServerRecording() {
-  await startMic();
+async function startServerRecording(inputDevice?: string) {
+  await startMic(inputDevice);
   pcmBuffers = [];
+  browserBufferOverflow = false;
   isServerRecording = true;
   recordingStartTime = Date.now();
 
@@ -347,20 +389,22 @@ async function startServerRecording() {
   scriptNode = micAudioCtx!.createScriptProcessor(4096, 1, 1);
   const source = micAudioCtx!.createMediaStreamSource(micStream!);
   scriptNode.onaudioprocess = (e) => {
-    if (!isServerRecording) return;
+    if (!isServerRecording || browserBufferOverflow) return;
     const input = e.inputBuffer.getChannelData(0);
+    const buffered = pcmBuffers.reduce((sum, buffer) => sum + buffer.length, 0);
+    if (buffered + input.length > micAudioCtx!.sampleRate * 35 * 60) { browserBufferOverflow = true; return; }
     pcmBuffers.push(new Float32Array(input));
   };
   source.connect(scriptNode);
   scriptNode.connect(micAudioCtx!.destination);
 }
 
-async function stopServerRecording(): Promise<TranscriptionResult> {
+async function transcribeServerRecording(final: boolean): Promise<TranscriptionResult> {
   const durationMs = Date.now() - recordingStartTime;
-  isServerRecording = false;
+  if (final) isServerRecording = false;
 
-  // Disconnect script node
-  if (scriptNode) {
+  // Disconnect only on explicit Stop, never between meeting segments.
+  if (final && scriptNode) {
     scriptNode.disconnect();
     scriptNode = null;
   }
@@ -390,7 +434,8 @@ async function stopServerRecording(): Promise<TranscriptionResult> {
   // Build WAV file
   const wavBuffer = createWavBuffer(pcm16, targetRate);
 
-  stopMic();
+  if (final) stopMic();
+  if (!pcm16.length) return { text: "", language: currentSettings.language, duration_ms: 0 };
 
   // Send to local server
   const res = await fetch(`${SERVER_URL}/api/transcribe?lang=${currentSettings.language}`, {
@@ -448,14 +493,14 @@ function writeString(view: DataView, offset: number, str: string) {
 // ─── Web Speech API recording (fallback) ─────────────────────
 
 async function startWebSpeechRecording() {
-  await startMic();
-
+  if (!currentSettings.browser_speech_enabled) throw new Error(t("api.browserSpeechOptInRequired"));
   const SpeechRecognition =
     (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
 
   if (!SpeechRecognition) {
     throw new Error(t("api.speechRecognitionUnavailable"));
   }
+  await startMic();
 
   return new Promise<void>((resolve, reject) => {
     recognizedText = "";
@@ -483,16 +528,18 @@ async function startWebSpeechRecording() {
     };
 
     recognition.onerror = (event: any) => {
-      if (event.error === "not-allowed") {
-        reject(new Error(t("api.microphoneAccessDenied")));
-      }
+      stopMic();
+      recognition = null;
+      reject(new Error(event.error === "not-allowed" ? t("api.microphoneAccessDenied") : t("api.speechRecognitionStartFailed", { error: event.error })));
     };
+    recognition.onend = () => { stopMic(); recognition = null; };
 
     recognition.onstart = () => resolve();
 
     try {
       recognition.start();
     } catch (e) {
+      stopMic(); recognition = null;
       reject(new Error(t("api.speechRecognitionStartFailed", { error: String(e) })));
     }
   });
@@ -519,6 +566,7 @@ async function stopWebSpeechRecording(): Promise<TranscriptionResult> {
 
 const browserApi = {
   getSettings: () => Promise.resolve({ ...currentSettings }),
+  getStartupFile: () => Promise.resolve(null as string | null),
 
   saveSettings: (settings: Settings) => {
     currentSettings = { ...settings };
@@ -604,24 +652,30 @@ const browserApi = {
     }
   },
 
-  startRecording: async (_systemAudio?: boolean) => {
+  startRecording: async (_systemAudio?: boolean, inputDevice?: string) => {
+    if (recordingFinishing || recordingStarting || recognition || isServerRecording || micStream) throw new Error(t("api.recordingAlreadyActive"));
+    recordingStarting = true;
     try {
-      if (await checkServer()) {
-        return startServerRecording();
-      }
-    } catch (_) {
-      // Server failed, fall through to Web Speech
-    }
-    return startWebSpeechRecording();
+      if (await checkServer()) return await startServerRecording(inputDevice);
+      if (inputDevice && inputDevice !== "default") throw new Error(t("micTest.browserDeviceUnsupported"));
+      return await startWebSpeechRecording();
+    } finally { recordingStarting = false; }
   },
 
   stopRecording: async (): Promise<TranscriptionResult> => {
-    if (isServerRecording) {
-      return stopServerRecording();
-    }
-    return stopWebSpeechRecording();
+    recordingFinishing = true;
+    try { return await (isServerRecording ? transcribeServerRecording(true) : stopWebSpeechRecording()); }
+    finally { recordingFinishing = false; }
   },
 
+  captureRecordingSegment: async (): Promise<TranscriptionResult> => {
+    if (!isServerRecording) throw new Error(t("meeting.segmentNeedsLocal"));
+    if (serverSegmentBusy) throw new Error(t("meeting.processingBehind"));
+    serverSegmentBusy = true;
+    try { return await transcribeServerRecording(false); }
+    finally { serverSegmentBusy = false; }
+  },
+  getRecordingCaptureStatus: () => Promise.resolve({ recording: recognition !== null || isServerRecording, buffered_samples: pcmBuffers.reduce((sum,b) => sum + b.length, 0), overflowed: browserBufferOverflow, error: null as string | null }),
   getRecordingStatus: () => Promise.resolve(recognition !== null || isServerRecording),
   startDictation: async (): Promise<string> => {
     await browserApi.startRecording();
@@ -638,6 +692,11 @@ const browserApi = {
   initJobQueue: () => Promise.resolve(),
 
   getDictionary: () => Promise.resolve({ ...currentDict }),
+  addAecDictionaryTerms: () => {
+    currentDict = addDefaultAecTerms(currentDict);
+    saveLocalDictionary(currentDict);
+    return Promise.resolve({ ...currentDict });
+  },
 
   saveDictionary: (dict: Dictionary) => {
     currentDict = { ...dict };
@@ -645,14 +704,20 @@ const browserApi = {
     return Promise.resolve();
   },
 
-  addDictionaryWord: (word: string, replacement: string | null) => {
+  addDictionaryWord: (word: string, replacement: string | null, pronunciation?: string) => {
     currentDict.words[word] = replacement;
+    if (pronunciation !== undefined) {
+      currentDict.pronunciations ??= {};
+      if (pronunciation.trim()) currentDict.pronunciations[word] = pronunciation.trim();
+      else delete currentDict.pronunciations[word];
+    }
     saveLocalDictionary(currentDict);
     return Promise.resolve();
   },
 
   removeDictionaryWord: (word: string) => {
     delete currentDict.words[word];
+    if (currentDict.pronunciations) delete currentDict.pronunciations[word];
     saveLocalDictionary(currentDict);
     return Promise.resolve();
   },

@@ -1,0 +1,19 @@
+[
+  {"canonical":"OpenAEC","aliases":["OpenAC","Open AC","Open A C","Open AEC","Open A E C","OpenAI C","open a ee ceee","open aa ee see"],"pronunciation_nl":"open aa ee see","display_pronunciation_nl":"open a ee ceee"},
+  {"canonical":"AEC","aliases":["A E C","aa ee see"],"pronunciation_nl":"aa ee see"},
+  {"canonical":"IT","aliases":["i tee","ie tee","I T"],"pronunciation_nl":"ie tee","display_pronunciation_nl":"i tee","case_sensitive":true},
+  {"canonical":"IFC","aliases":["I F C","ie ef see"],"pronunciation_nl":"ie ef see"},
+  {"canonical":"BIM","aliases":[],"pronunciation_nl":"bim"},
+  {"canonical":"Revit","aliases":["Rev it"],"pronunciation_nl":"revvit"},
+  {"canonical":"Allplan","aliases":["Alplan","All plan"],"pronunciation_nl":"al plan"},
+  {"canonical":"Archicad","aliases":["ArchiCAD","Archi CAD"],"pronunciation_nl":"ar ki kad"},
+  {"canonical":"AutoCAD","aliases":["Auto CAD"],"pronunciation_nl":"auto kad"},
+  {"canonical":"CAD","aliases":[],"pronunciation_nl":"kad"},
+  {"canonical":"GIS","aliases":[],"pronunciation_nl":"gis"},
+  {"canonical":"MEP","aliases":["M E P"],"pronunciation_nl":"em ee pee"},
+  {"canonical":"MCP","aliases":["M C P"],"pronunciation_nl":"em see pee"},
+  {"canonical":"API","aliases":["A P I"],"pronunciation_nl":"aa pee ie"},
+  {"canonical":"NL-SfB","aliases":["NL SfB"],"pronunciation_nl":"en el es ef bee"},
+  {"canonical":"NEN","aliases":[],"pronunciation_nl":"nen"},
+  {"canonical":"Eurocode","aliases":[],"pronunciation_nl":"eurocode"}
+]

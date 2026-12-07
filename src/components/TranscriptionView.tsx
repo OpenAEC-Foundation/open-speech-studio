@@ -1,3 +1,4 @@
+import TranscriptWarning from "./TranscriptWarning";
 import { api, type TranscriptionResult } from "../lib/api";
 import { createSignal, For, Show } from "solid-js";
 import { useI18n } from "../lib/i18n";
@@ -7,6 +8,7 @@ interface TranscriptionViewProps {
   isRecording: boolean;
   isModelLoaded: boolean;
   onRecord: () => void;
+  onOpenModels: () => void;
   hotkey: string;
   modelName: string;
 }
@@ -71,8 +73,8 @@ export default function TranscriptionView(props: TranscriptionViewProps) {
               </div>
             </Show>
             <Show when={!props.isModelLoaded}>
-              <button class="btn btn-primary btn-large" onClick={props.onRecord} disabled>
-                {t("transcription.modelRequired")}
+              <button class="btn btn-primary btn-large" onClick={props.onOpenModels}>
+                {t("transcription.chooseModel")}
               </button>
             </Show>
           </div>
@@ -83,6 +85,7 @@ export default function TranscriptionView(props: TranscriptionViewProps) {
             {(result) => (
               <div class="transcription-item">
                 <div class="transcription-text">{result.text}</div>
+                <TranscriptWarning originalText={result.original_text} />
                 <div class="transcription-meta">
                   <span class="meta-tag">{result.language || "auto"}</span>
                   <span class="meta-tag">{result.duration_ms}ms</span>

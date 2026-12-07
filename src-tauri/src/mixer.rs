@@ -23,7 +23,10 @@ const NS_PER_SAMPLE: i128 = 1_000_000_000 / SAMPLE_RATE as i128;
 /// stream still lands at its own position instead of after the cut.
 const DRAIN_MARGIN_SAMPLES: usize = (SAMPLE_RATE as usize * 300) / 1000;
 
+const MAX_BUFFERED_SAMPLES: usize = SAMPLE_RATE as usize * 35 * 60;
+
 pub struct TimelineMixer {
+    overflowed: bool,
     /// The retained part of the timeline. `samples[0]` sits at absolute
     /// position `drained`.
     samples: Vec<f32>,
@@ -35,6 +38,7 @@ impl TimelineMixer {
     pub fn new() -> Self {
         Self {
             samples: Vec::new(),
+            overflowed: false,
             drained: 0,
         }
     }
@@ -42,7 +46,7 @@ impl TimelineMixer {
     /// Mix `samples` into the timeline at `offset_ns` after the recording
     /// origin. Gaps become silence, overlapping sources are summed.
     pub fn write(&mut self, offset_ns: i128, samples: &[f32]) {
-        if samples.is_empty() {
+        if self.overflowed || samples.is_empty() {
             return;
         }
 
@@ -61,7 +65,8 @@ impl TimelineMixer {
         }
 
         let start = position - self.drained;
-        let end = start + samples.len();
+        let Some(end) = start.checked_add(samples.len()) else { self.overflowed = true; return; };
+        if end > MAX_BUFFERED_SAMPLES { self.overflowed = true; return; }
         if self.samples.len() < end {
             self.samples.resize(end, 0.0);
         }
@@ -93,7 +98,10 @@ impl TimelineMixer {
     /// consistent for whatever arrives next.
     pub fn clear(&mut self) {
         let _ = self.take_all();
+        self.overflowed = false;
     }
+
+    pub fn status(&self) -> (usize, bool) { (self.samples.len(), self.overflowed) }
 }
 
 #[cfg(test)]
@@ -212,4 +220,33 @@ mod tests {
         mixer.write(at(110), &[0.5]);
         assert_eq!(mixer.take_all().len(), 11);
     }
+    #[test]
+    fn markers_keep_their_sample_positions_while_a_segment_is_processing() {
+        use std::sync::{Arc, Mutex, Barrier};
+        let mixer = Arc::new(Mutex::new(TimelineMixer::new()));
+        let expected: Vec<f32> = (0..16000).map(|i| (i % 1000) as f32 / 1000.0).collect();
+        mixer.lock().unwrap().write(at(0), &expected[..8000]);
+        let first = mixer.lock().unwrap().take();
+        let barrier = Arc::new(Barrier::new(2));
+        let worker_barrier = barrier.clone();
+        let worker = std::thread::spawn(move || { worker_barrier.wait(); first });
+        // Inference still owns the first segment. Capture writes new samples
+        // to the same live timeline before the worker is allowed to finish.
+        mixer.lock().unwrap().write(at(8000), &expected[8000..]);
+        let second = mixer.lock().unwrap().take();
+        let final_tail = mixer.lock().unwrap().take_all();
+        barrier.wait();
+        let mut actual = worker.join().unwrap(); actual.extend(second); actual.extend(final_tail);
+        assert_eq!(actual, expected); // Every marker exactly once, including tail.
+    }
+
+    #[test]
+    fn overload_is_bounded_and_reported_without_allocating_the_timestamp_gap() {
+        let mut mixer = TimelineMixer::new();
+        mixer.write(at(0), &[0.5; 10]);
+        mixer.write(at(MAX_BUFFERED_SAMPLES), &[0.8; 10]);
+        assert_eq!(mixer.status(), (10, true));
+        assert_eq!(mixer.take_all(), vec![0.5; 10]);
+    }
+
 }

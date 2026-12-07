@@ -164,6 +164,7 @@ export default function TextToSpeech(props: TextToSpeechProps) {
     <div class="tts-view">
       <h2>{t("tts.title")}</h2>
       <p class="view-description">{t("tts.descriptionPiper")}</p>
+      <p class="setting-hint">{t("tts.modernDutchRuntime")}</p>
 
       <Show when={statusMsg()}>
         <div class="status-msg">{statusMsg()}</div>

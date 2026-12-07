@@ -1,8 +1,12 @@
+import { Show } from "solid-js";
+import type { Settings } from "../lib/api";
+import ReleaseCheck from "./ReleaseCheck";
+import UsageStats from "./UsageStats";
 import { useI18n } from "../lib/i18n";
 import appIcon from "../assets/icon.png";
 import { version as appVersion } from "../../package.json";
 
-export default function About() {
+export default function About(props: { settings: Settings | null; onSave(settings: Settings): Promise<void> }) {
   const { t } = useI18n();
   return (
     <div class="about-page">
@@ -31,6 +35,8 @@ export default function About() {
         </div>
       </div>
 
+      <Show when={!props.settings?.managed_mode}><ReleaseCheck settings={props.settings} onSave={props.onSave} /></Show>
+      <UsageStats />
       <p class="about-copyright">{t("about.copyright")}</p>
     </div>
   );

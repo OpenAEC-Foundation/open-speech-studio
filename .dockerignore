@@ -1,0 +1,10 @@
+.git
+node_modules
+target
+src-tauri/target
+models
+bin
+dist
+.env*
+*.log
+docs/concurrentieonderzoek.md

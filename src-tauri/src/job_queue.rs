@@ -284,7 +284,7 @@ impl JobQueue {
                 };
                 dbg_log!("[DEBUG] worker: starting transcription for job {} ({} samples, remote={})", job_id, job.audio.len(), job.remote);
                 let result_text = run_one(&job, &transcriber, &app_ref, &runtime_ref);
-                dbg_log!("[DEBUG] worker: transcription done, text='{}'", &result_text[..result_text.len().min(80)]);
+                dbg_log!("[DEBUG] worker: transcription done ({} characters)", result_text.chars().count());
                 let duration_ms = start.elapsed().as_millis() as u64;
 
                 // Update session with result

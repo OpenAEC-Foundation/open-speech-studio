@@ -9,11 +9,13 @@ export default function MicTest() {
   const [devices, setDevices] = createSignal<string[]>([]);
   const [selectedDevice, setSelectedDevice] = createSignal("default");
   const [isTesting, setIsTesting] = createSignal(false);
+  const [starting, setStarting] = createSignal(false);
   const [micLevel, setMicLevel] = createSignal(0);
   const [waveform, setWaveform] = createSignal<number[]>(new Array(40).fill(4));
   const [testResult, setTestResult] = createSignal<TranscriptionResult | null>(null);
   const [status, setStatus] = createSignal<{ type: "info" | "success" | "error"; text: string } | null>(null);
   const [isModelLoaded, setIsModelLoaded] = createSignal(false);
+  let disposed = false;
   let animFrame: number | null = null;
   let levelInterval: ReturnType<typeof setInterval> | null = null;
   // Keep a short history of levels for the waveform bars
@@ -21,8 +23,9 @@ export default function MicTest() {
 
   onMount(async () => {
     try {
-      const devs = await api.getAudioDevices();
+      const [devs, settings] = await Promise.all([api.getAudioDevices(), api.getSettings()]);
       setDevices(devs);
+      setSelectedDevice(settings.audio_device || "default");
     } catch (e) {
       console.error("Failed to get audio devices:", e);
     }
@@ -34,8 +37,10 @@ export default function MicTest() {
   });
 
   onCleanup(() => {
+    disposed = true;
     if (animFrame) cancelAnimationFrame(animFrame);
     if (levelInterval) clearInterval(levelInterval);
+    if (isTesting()) void api.stopRecording().catch(() => {});
   });
 
   // Poll audio level from Rust backend and update waveform
@@ -79,13 +84,15 @@ export default function MicTest() {
     setTestResult(null);
     setStatus({ type: "info", text: t("micTest.started") });
 
+    setStarting(true);
     try {
-      await api.startRecording();
+      await api.startRecording(false, selectedDevice());
+      if (disposed) { await api.stopRecording(); return; }
       setIsTesting(true);
       startWaveformAnimation();
     } catch (e) {
       setStatus({ type: "error", text: t("micTest.micError", { error: String(e) }) });
-    }
+    } finally { setStarting(false); }
   };
 
   const stopTest = async () => {
@@ -140,6 +147,7 @@ export default function MicTest() {
 
         <select
           class="mic-select"
+          disabled={isTesting() || starting()}
           value={selectedDevice()}
           onChange={(e) => setSelectedDevice(e.target.value)}
         >
@@ -149,6 +157,7 @@ export default function MicTest() {
           ))}
         </select>
 
+        <p class="setting-hint">{t("micTest.temporaryChoice")}</p>
         {/* Level meter */}
         <div class="mic-level-container">
           <div class="mic-level-label">
@@ -180,7 +189,7 @@ export default function MicTest() {
               </button>
             }
           >
-            <button class="btn btn-primary btn-large" onClick={startTest}>
+            <button class="btn btn-primary btn-large" onClick={startTest} disabled={starting()}>
               {t("micTest.startTest")}
             </button>
           </Show>

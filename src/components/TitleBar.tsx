@@ -13,7 +13,7 @@ const isMac = navigator.platform?.startsWith("Mac");
 /// menu open/close.
 const USERINFO_DEBOUNCE_MS = 5000;
 
-export default function TitleBar() {
+export default function TitleBar(props: {managed?: boolean}) {
   const { t } = useI18n();
   // Auth lives in the shared authStore so other components (SettingsPanel,
   // etc.) react to login/logout without their own refresh plumbing.
@@ -139,8 +139,8 @@ export default function TitleBar() {
       <div class="titlebar-title" data-tauri-drag-region>
         Open Speech Studio <span class="titlebar-version">v{appVersion}</span>
       </div>
-      <div class="titlebar-buttons">
-        <div class="titlebar-auth-wrap">
+      <div class="titlebar-buttons" classList={{"managed-titlebar":!!props.managed}}>
+        <div class="titlebar-auth-wrap" style={{display: props.managed ? "none" : undefined}}>
           <button
             class="titlebar-avatar"
             classList={{ "titlebar-avatar-signed-out": !user() }}

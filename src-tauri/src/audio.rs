@@ -48,6 +48,7 @@ enum StreamRole {
 pub struct AudioRecorder {
     /// Shared 16 kHz timeline both streams mix into.
     mixer: Arc<Mutex<TimelineMixer>>,
+    capture_error: Arc<Mutex<Option<String>>>,
     /// Secondary buffer for dictation — only filled when dictation_active is
     /// true, and only ever by the microphone stream.
     dictation_buffer: Arc<Mutex<Vec<f32>>>,
@@ -80,6 +81,7 @@ impl AudioRecorder {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             mixer: Arc::new(Mutex::new(TimelineMixer::new())),
+            capture_error: Arc::new(Mutex::new(None)),
             dictation_buffer: Arc::new(Mutex::new(Vec::new())),
             dictation_active: Arc::new(AtomicBool::new(false)),
             level: Arc::new(Mutex::new(0.0)),
@@ -235,23 +237,24 @@ impl AudioRecorder {
         // Devices deliver whatever their driver prefers: float on Windows and
         // macOS, usually 16-bit integers on ALSA. Everything downstream works
         // in f32, so integer formats are converted on the way in.
+        let capture_error = self.capture_error.clone();
         use cpal::SampleFormat as F;
         let stream = match sample_format {
             F::F32 => device.build_input_stream(
                 &config,
                 process,
-                move |err| log::error!("{role:?} audio stream error: {err}"),
+                move |err| { let message = format!("{role:?} audio stream error: {err}"); log::error!("{message}"); if let Ok(mut error) = capture_error.lock() { *error = Some(message); } },
                 None,
             )?,
-            F::I8 => build_converting_stream::<i8>(device, &config, role, process)?,
-            F::I16 => build_converting_stream::<i16>(device, &config, role, process)?,
-            F::I32 => build_converting_stream::<i32>(device, &config, role, process)?,
-            F::I64 => build_converting_stream::<i64>(device, &config, role, process)?,
-            F::U8 => build_converting_stream::<u8>(device, &config, role, process)?,
-            F::U16 => build_converting_stream::<u16>(device, &config, role, process)?,
-            F::U32 => build_converting_stream::<u32>(device, &config, role, process)?,
-            F::U64 => build_converting_stream::<u64>(device, &config, role, process)?,
-            F::F64 => build_converting_stream::<f64>(device, &config, role, process)?,
+            F::I8 => build_converting_stream::<i8>(device, &config, role, capture_error.clone(), process)?,
+            F::I16 => build_converting_stream::<i16>(device, &config, role, capture_error.clone(), process)?,
+            F::I32 => build_converting_stream::<i32>(device, &config, role, capture_error.clone(), process)?,
+            F::I64 => build_converting_stream::<i64>(device, &config, role, capture_error.clone(), process)?,
+            F::U8 => build_converting_stream::<u8>(device, &config, role, capture_error.clone(), process)?,
+            F::U16 => build_converting_stream::<u16>(device, &config, role, capture_error.clone(), process)?,
+            F::U32 => build_converting_stream::<u32>(device, &config, role, capture_error.clone(), process)?,
+            F::U64 => build_converting_stream::<u64>(device, &config, role, capture_error.clone(), process)?,
+            F::F64 => build_converting_stream::<f64>(device, &config, role, capture_error.clone(), process)?,
             other => {
                 return Err(format!(
                     "{:?} device uses unsupported sample format {:?}",
@@ -278,6 +281,16 @@ impl AudioRecorder {
     /// from the slower stream still lands in place (meeting segment capture).
     pub fn take_buffer(&self) -> Vec<f32> {
         self.mixer.lock().map(|mut m| m.take()).unwrap_or_default()
+    }
+
+    pub fn take_final_buffer(&self) -> Vec<f32> {
+        self.mixer.lock().map(|mut m| m.take_all()).unwrap_or_default()
+    }
+
+    pub fn capture_error(&self) -> Option<String> { self.capture_error.lock().ok().and_then(|e| e.clone()) }
+
+    pub fn buffer_status(&self) -> (usize, bool) {
+        self.mixer.lock().map(|m| m.status()).unwrap_or((0, true))
     }
 
     /// Discard whatever is buffered without transcribing it.
@@ -339,6 +352,7 @@ fn build_converting_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     role: StreamRole,
+    capture_error: Arc<Mutex<Option<String>>>,
     mut process: impl FnMut(&[f32], &cpal::InputCallbackInfo) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
@@ -353,7 +367,7 @@ where
             converted.extend(data.iter().map(|s| -> f32 { cpal::Sample::from_sample(*s) }));
             process(&converted, info);
         },
-        move |err| log::error!("{role:?} audio stream error: {err}"),
+        move |err| { let message = format!("{role:?} audio stream error: {err}"); log::error!("{message}"); if let Ok(mut error) = capture_error.lock() { *error = Some(message); } },
         None,
     )
 }
@@ -411,13 +425,20 @@ fn open_input_device(
     host: &cpal::Host,
     configured: Option<&str>,
 ) -> Result<cpal::Device, Box<dyn std::error::Error>> {
-    if let Some(name) = resolve_device_name(configured, &list_input_devices()?) {
+    let available = list_input_devices()?;
+    if let Some(requested) = configured.filter(|name| !name.is_empty() && *name != "default") {
+        if !available.iter().any(|name| name == requested) {
+            return Err(format!("Input device '{requested}' is not available. Reconnect it or select the system default.").into());
+        }
+    }
+    if let Some(name) = resolve_device_name(configured, &available) {
         if let Some(device) = host
             .input_devices()?
             .find(|d| d.name().map(|n| n == name).unwrap_or(false))
         {
             return Ok(device);
         }
+        return Err(format!("Input device '{name}' disconnected before recording started").into());
     }
     host.default_input_device()
         .ok_or_else(|| "No input device available".into())

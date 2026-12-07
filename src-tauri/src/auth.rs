@@ -95,7 +95,7 @@ pub struct UserInfo {
 /// overridable by env, so there is nothing left that can be unconfigured.
 #[tauri::command]
 pub fn auth_is_configured() -> bool {
-    true
+    !crate::settings::managed_mode()
 }
 
 #[tauri::command]
@@ -103,6 +103,7 @@ pub async fn auth_login(
     app: tauri::AppHandle,
     page_text: Option<accounts::CallbackPage>,
 ) -> Result<UserProfile, String> {
+    if crate::settings::managed_mode() { return Err("Account login is disabled in managed mode".into()); }
     accounts::accounts_sign_in(app, page_text)
         .await
         .map(UserProfile::from)
@@ -110,11 +111,12 @@ pub async fn auth_login(
 
 #[tauri::command]
 pub fn auth_logout() {
-    accounts::accounts_sign_out();
+    if !crate::settings::managed_mode() { accounts::accounts_sign_out(); }
 }
 
 #[tauri::command]
 pub async fn auth_current_user() -> Option<UserProfile> {
+    if crate::settings::managed_mode() { return None; }
     accounts::accounts_get_user().await.map(UserProfile::from)
 }
 
@@ -122,6 +124,7 @@ pub async fn auth_current_user() -> Option<UserProfile> {
 /// Not cached here — the caller controls refresh cadence.
 #[tauri::command]
 pub async fn auth_userinfo() -> Result<UserInfo, String> {
+    if crate::settings::managed_mode() { return Err("Accounts are disabled in managed mode".into()); }
     let value = accounts::accounts_fetch("/oauth/userinfo".into(), None, None).await?;
     serde_json::from_value(value).map_err(|e| format!("userinfo unreadable: {e}"))
 }

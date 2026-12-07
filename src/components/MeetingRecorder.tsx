@@ -1,3 +1,6 @@
+import { recordUsage } from "../lib/usageStats";
+import { MeetingSession } from "../lib/meetingSession";
+import TranscriptWarning from "./TranscriptWarning";
 import { createSignal, createEffect, onCleanup, onMount, Show, For } from "solid-js";
 import { api, type TranscriptionResult, type ModelInfo, getMicAnalyser, isServerMode } from "../lib/api";
 import { useI18n, getLanguageOptions } from "../lib/i18n";
@@ -19,6 +22,10 @@ interface MeetingRecorderProps {
 
 export default function MeetingRecorder(props: MeetingRecorderProps) {
   const { t, locale } = useI18n();
+  const [segmentErrors, setSegmentErrors] = createSignal<string[]>([]);
+  const [processingSegment, setProcessingSegment] = createSignal(false);
+  const [finishing, setFinishing] = createSignal(false);
+  const [starting, setStarting] = createSignal(false);
   const [isRecording, setIsRecording] = createSignal(false);
   const [segments, setSegments] = createSignal<MeetingSegment[]>([]);
   const [status, setStatus] = createSignal(t("meeting.statusReady"));
@@ -39,6 +46,8 @@ export default function MeetingRecorder(props: MeetingRecorderProps) {
   const [systemActive, setSystemActive] = createSignal(false);
   const [systemLevel, setSystemLevel] = createSignal(0);
   const [systemSilentSec, setSystemSilentSec] = createSignal<number | null>(null);
+  let sessionStartSegment = 0;
+  let healthTimer: ReturnType<typeof setInterval> | null = null;
   let systemPollTimer: ReturnType<typeof setInterval> | null = null;
 
   const wantsSystemAudio = () => meetingType() === "online" && isTauri;
@@ -118,6 +127,8 @@ export default function MeetingRecorder(props: MeetingRecorderProps) {
     stopSystemMonitor();
     if (animFrame) cancelAnimationFrame(animFrame);
     if (autoTranscribeTimer) clearInterval(autoTranscribeTimer);
+    if (healthTimer) clearInterval(healthTimer);
+    if (isRecording()) void session.stop().catch(() => {});
     closeMeetingOverlay();
     if (isRecording()) props.onRecordingStop?.();
   });
@@ -201,12 +212,28 @@ export default function MeetingRecorder(props: MeetingRecorderProps) {
     setMicWaveform(new Array(32).fill(2));
   };
 
+  const session = new MeetingSession<TranscriptionResult>({
+    start: () => api.startRecording(wantsSystemAudio()),
+    segment: () => api.captureRecordingSegment(),
+    stop: () => api.stopRecording(),
+    result: result => {
+      if (result.text?.trim()) {
+        setSegments(prev => [...prev, { ...result, timestamp: formatTime(new Date()) }]);
+        if (props.audioFeedback !== false) soundTranscriptionDone();
+      }
+    },
+    error: error => { setSegmentErrors(prev => [...prev, String(error)]); setStatus(t("meeting.statusSegmentError", { error: String(error) })); if (props.audioFeedback !== false) soundError(); },
+  });
+
   const startRecording = async () => {
+    if (starting() || finishing()) return;
+    setStarting(true);
     try {
       if (props.audioFeedback !== false) soundRecordStart();
-      await api.startRecording(wantsSystemAudio());
+      await session.start();
       setIsRecording(true);
       setStartTime(new Date());
+      sessionStartSegment = segments().length;
       setStatus(t("meeting.statusRecording"));
       timerInterval = setInterval(updateElapsed, 1000);
       startMicMonitor();
@@ -216,6 +243,15 @@ export default function MeetingRecorder(props: MeetingRecorderProps) {
 
       // Start auto-transcribe interval
       const intervalMs = autoInterval() * 60 * 1000;
+      healthTimer = setInterval(async () => {
+        try {
+          const health = await api.getRecordingCaptureStatus();
+          if (isRecording() && (health.error || health.overflowed || !health.recording)) {
+            await stopRecording();
+            setStatus(t("meeting.captureStopped", { reason: health.error || (health.overflowed ? t("meeting.bufferFull") : t("meeting.captureLost")) }));
+          }
+        } catch (error) { setStatus(t("meeting.statusError", { error: String(error) })); }
+      }, 1000);
       autoTranscribeTimer = setInterval(() => {
         if (isRecording()) {
           captureSegment();
@@ -224,31 +260,24 @@ export default function MeetingRecorder(props: MeetingRecorderProps) {
     } catch (e) {
       if (props.audioFeedback !== false) soundError();
       setStatus(t("meeting.statusError", { error: String(e) }));
-    }
+    } finally { setStarting(false); }
   };
 
   const captureSegment = async () => {
-    if (!isRecording()) return;
-    stopMicMonitor();
-    if (props.audioFeedback !== false) soundRecordStop();
-
-    try {
-      const result = await api.stopRecording();
-      if (result.text && result.text.trim().length > 0) {
-        setSegments((prev) => [...prev, { ...result, timestamp: formatTime(new Date()) }]);
-        if (props.audioFeedback !== false) soundTranscriptionDone();
-      }
-      if (props.audioFeedback !== false) soundRecordStart();
-      await api.startRecording(wantsSystemAudio());
-      startMicMonitor();
-      setStatus(t("meeting.statusSegments", { count: segments().length + 1 }));
-    } catch (e) {
-      if (props.audioFeedback !== false) soundError();
-      setStatus(t("meeting.statusSegmentError", { error: String(e) }));
-    }
+    if (!isRecording() || finishing()) return;
+    if (session.pending) { setStatus(t("meeting.processingBehind")); return; }
+    setProcessingSegment(true);
+    try { await session.capture(); }
+    finally { setProcessingSegment(false); }
   };
 
   const stopRecording = async () => {
+    if (finishing() || !isRecording()) return;
+    setFinishing(true);
+    const capturedMs = Date.now() - (startTime()?.getTime() || Date.now());
+    setIsRecording(false);
+    setStatus(t("meeting.finalizing"));
+    if (healthTimer) { clearInterval(healthTimer); healthTimer = null; }
     if (timerInterval) {
       clearInterval(timerInterval);
       timerInterval = null;
@@ -264,18 +293,16 @@ export default function MeetingRecorder(props: MeetingRecorderProps) {
 
     try {
       if (props.audioFeedback !== false) soundRecordStop();
-      const result = await api.stopRecording();
-      setIsRecording(false);
-      if (result.text && result.text.trim().length > 0) {
-        setSegments((prev) => [...prev, { ...result, timestamp: formatTime(new Date()) }]);
-        if (props.audioFeedback !== false) soundTranscriptionDone();
-      }
-      setStatus(t("meeting.statusStopped", { count: segments().length + (result.text ? 1 : 0) }));
+      await session.stop();
+      const accepted = segments().slice(sessionStartSegment);
+      recordUsage(accepted.map(s=>s.text).join(" "), capturedMs, accepted.reduce((sum,s)=>sum+s.duration_ms,0));
+      setStatus(t("meeting.statusStopped", { count: segments().length }));
     } catch (e) {
+      setSegmentErrors(prev => [...prev, String(e)]);
       setIsRecording(false);
       if (props.audioFeedback !== false) soundError();
       setStatus(t("meeting.statusError", { error: String(e) }));
-    }
+    } finally { setFinishing(false); }
   };
 
   const formatTime = (date: Date) => date.toLocaleTimeString(locale() === "nl" ? "nl-NL" : "en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -289,6 +316,7 @@ export default function MeetingRecorder(props: MeetingRecorderProps) {
 
   const clearSegments = () => {
     setSegments([]);
+    setSegmentErrors([]);
     setElapsed("00:00:00");
     setStartTime(null);
     setMicPeak(0);
@@ -550,18 +578,18 @@ ${paragraphs}
                     <button class="btn btn-danger" onClick={stopRecording}>
                       {t("meeting.stopRecording")}
                     </button>
-                    <button class="btn btn-primary" onClick={captureSegment}>
+                    <button class="btn btn-primary" disabled={processingSegment()} onClick={captureSegment}>
                       {t("meeting.saveSegment")}
                     </button>
                   </>
                 }
               >
-                <button class="btn btn-primary" onClick={startRecording}>
+                <button class="btn btn-primary" disabled={starting() || finishing()} onClick={startRecording}>
                   {t("meeting.startRecording")}
                 </button>
               </Show>
 
-              <Show when={segments().length > 0 && !isRecording()}>
+              <Show when={segments().length > 0 && !isRecording() && !finishing()}>
                 <button class="btn" onClick={copyTranscript}>{t("meeting.copyAll")}</button>
                 <button class="btn" onClick={exportTxt}>{t("meeting.exportTxt")}</button>
                 <button class="btn" onClick={exportMarkdown}>{t("meeting.exportMd")}</button>
@@ -581,7 +609,8 @@ ${paragraphs}
             </div>
           </div>
 
-          <div class="meeting-status">{status()}</div>
+          <div class="meeting-status" role="status">{status()}</div>
+          <For each={segmentErrors()}>{error => <p role="alert" class="error-message">{t("meeting.statusSegmentError", { error })}</p>}</For>
 
           {/* Transcript segments */}
           <div class="meeting-transcript">
@@ -611,6 +640,7 @@ ${paragraphs}
                       <span class="meta-tag">{segment.duration_ms}ms</span>
                     </div>
                     <div class="meeting-segment-text">{segment.text}</div>
+                    <TranscriptWarning originalText={segment.original_text} />
                   </div>
                 )}
               </For>

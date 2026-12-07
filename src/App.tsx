@@ -1,4 +1,7 @@
-import { createSignal, onMount, onCleanup, Show } from "solid-js";
+import { latestRelease, compareVersions, type ReleaseInfo } from "./lib/releases";
+import { recordUsage } from "./lib/usageStats";
+import { version as installedVersion } from "../package.json";
+import { createEffect, createSignal, onMount, onCleanup, Show } from "solid-js";
 import { api, type Settings, type TranscriptionResult } from "./lib/api";
 import { useI18n, type Locale } from "./lib/i18n";
 import Sidebar from "./components/Sidebar";
@@ -189,10 +192,13 @@ function getEstimatedSeconds(model: string, recordingMs: number): number {
 
 export default function App() {
   const { t, setLocale } = useI18n();
+  const [newRelease, setNewRelease] = createSignal<ReleaseInfo | null>(null);
+  const [startupFile, setStartupFile] = createSignal<string | null>(null);
   const [view, setView] = createSignal<View>("home");
   const [settings, setSettings] = createSignal<Settings | null>(null);
   const [isRecording, setIsRecording] = createSignal(false);
   const [isModelLoaded, setIsModelLoaded] = createSignal(false);
+  createEffect(() => { document.documentElement.dataset.theme = settings()?.theme === "light" ? "light" : "dark"; });
   // Transcription is possible either with a local model OR with the remote
   // server. The backend already bypasses the local pipeline when the server
   // is on (see start_file_job in lib.rs), but the UI used to gate purely on
@@ -338,6 +344,7 @@ export default function App() {
       console.log("[startup] settings:", JSON.stringify(s));
       if (s.ui_language) setLocale(s.ui_language as Locale);
       setSettings(s);
+      if (!s.managed_mode && s.check_updates_enabled) void latestRelease().then(release=>{if(compareVersions(installedVersion,release.version)!==0)setNewRelease(release);}).catch(()=>{});
       await registerHotkey(s.hotkey || "Ctrl+Super");
 
       const loaded = await api.isModelLoaded();
@@ -363,6 +370,8 @@ export default function App() {
         setStartupMsg(t("app.startupDownloadModel"));
       }
 
+      const initialFile = await api.getStartupFile();
+      if (initialFile) { setStartupFile(initialFile); setView("transcribe"); }
       // Auto-hide startup message after 5 seconds
       setTimeout(() => setStartupMsg(null), 5000);
     } catch (e) {
@@ -436,6 +445,7 @@ export default function App() {
       updateEstimate(modelName, recordingMs, Date.now() - transcribeStart);
 
       const finalText = result.text?.trim() || '';
+      recordUsage(finalText, recordingMs, result.duration_ms || Date.now()-transcribeStart);
 
       if (finalText && settings()?.auto_paste) {
         await api.typeText(finalText, settings()?.auto_enter === true);
@@ -444,6 +454,7 @@ export default function App() {
       setTranscriptions(prev => [{
         text: finalText,
         original_text: result.original_text,
+        repetition_warning: result.repetition_warning,
         language: result.language || settings()?.language || 'nl',
         duration_ms: result.duration_ms || 0,
       }, ...prev]);
@@ -475,7 +486,7 @@ export default function App() {
 
   return (
     <div class="app">
-      <TitleBar />
+      <TitleBar managed={settings()?.managed_mode ?? false} />
       <div class="app-main">
       <Sidebar
         currentView={view()}
@@ -488,6 +499,7 @@ export default function App() {
 
       <div class="app-body">
         {/* Startup notification bar */}
+        <Show when={newRelease()}>{release=><p class="startup-banner" role="status">{t(compareVersions(installedVersion,release().version)>0?"updates.ahead":"updates.available",{installed:installedVersion,latest:release().version})} <a href={release().url} target="_blank" rel="noopener noreferrer">{t("updates.releasePage")}</a></p>}</Show>
         <Show when={startupMsg()}>
           <div class="startup-bar">
             <span>{startupMsg()}</span>
@@ -502,13 +514,14 @@ export default function App() {
             isRecording={isRecording()}
             isModelLoaded={canTranscribe()}
             onRecord={handleRecord}
+            onOpenModels={() => setView("models")}
             hotkey={formatBothHotkeys()}
             modelName={settings()?.model_name || ""}
           />
         </Show>
 
         <div style={{ display: view() === "transcribe" ? "block" : "none" }}>
-          <FileTranscriber />
+          <FileTranscriber initialFilePath={startupFile()} onInitialFileHandled={()=>setStartupFile(null)} />
         </div>
 
         <Show when={view() === "mic-test"}>
@@ -544,7 +557,7 @@ export default function App() {
         </Show>
 
         <Show when={view() === "about"}>
-          <About />
+          <About settings={settings()} onSave={async s=>{await api.saveSettings(s);setSettings(s);}} />
         </Show>
 
         <Show when={view() === "models"}>

@@ -1,15 +1,7 @@
-/// Debug file logger (eprintln doesn't work for Windows GUI apps)
+/// Diagnostic logging uses the configured logger, never a hard-coded file.
 #[macro_export]
 macro_rules! dbg_log {
-    ($($arg:tt)*) => {{
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true).append(true)
-            .open(r"C:\Users\rickd\oss-debug.txt")
-        {
-            let _ = writeln!(f, "{}", format!($($arg)*));
-        }
-    }};
+    ($($arg:tt)*) => { log::debug!($($arg)*); };
 }
 
 mod app_config;
@@ -24,6 +16,7 @@ mod mixer;
 mod settings;
 mod speaker;
 mod transcriber;
+mod transcript;
 mod tts;
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +65,8 @@ pub struct AppState {
     settings: Arc<Mutex<settings::Settings>>,
     dictionary: Arc<Mutex<dictionary::Dictionary>>,
     is_recording: Arc<Mutex<bool>>,
+    recording_finishing: Arc<std::sync::atomic::AtomicBool>,
+    recording_worker: Arc<tokio::sync::Mutex<()>>,
     is_dictating: Arc<Mutex<bool>>,
     /// Active file transcription jobs: job_id -> child PID (for cancellation)
     file_jobs: Arc<Mutex<HashMap<String, u32>>>,
@@ -97,6 +92,7 @@ pub struct TranscriptionResult {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_text: Option<String>,
+    pub repetition_warning: bool,
     pub language: String,
     pub duration_ms: u64,
 }
@@ -138,12 +134,23 @@ async fn get_settings(state: State<'_, AppState>) -> Result<settings::Settings, 
 #[tauri::command]
 async fn save_settings(
     state: State<'_, AppState>,
-    new_settings: settings::Settings,
+    mut new_settings: settings::Settings,
 ) -> Result<(), String> {
+    new_settings.disable_unavailable_features();
+    new_settings.apply_runtime_overrides();
     let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
     *settings = new_settings.clone();
     settings::save_settings(&new_settings).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+fn get_startup_file() -> Option<String> {
+    let path = std::env::var_os("OPENAEC_OPEN").map(std::path::PathBuf::from)
+        .or_else(|| std::env::args_os().skip(1).map(std::path::PathBuf::from).find(|p| p.is_file()))?;
+    let path = path.canonicalize().ok()?;
+    if !path.is_file() || (settings::managed_mode() && !path.starts_with("/openaec")) { return None; }
+    Some(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -183,6 +190,7 @@ async fn download_model(
 ) -> Result<String, String> {
     let filename = format!("ggml-{}.bin", model_name);
 
+    if settings::managed_mode() { return Err("Model downloads are disabled in managed mode; mount models using OPENAEC_MODELS_DIR".into()); }
     // Skip download if a real model already exists anywhere (config dir, bundled, etc.)
     if let Some(existing) = settings::find_model_file(&filename) {
         return Ok(existing.to_string_lossy().to_string());
@@ -325,10 +333,15 @@ async fn load_model(state: State<'_, AppState>, model_path: String) -> Result<()
 async fn start_recording(
     state: State<'_, AppState>,
     system_audio: Option<bool>,
+    input_device: Option<String>,
 ) -> Result<(), String> {
+    if input_device.is_some() && *state.is_dictating.lock().map_err(|e| e.to_string())? {
+        return Err("Stop dictation before testing a different microphone".into());
+    }
     let mut is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
+    if state.recording_finishing.load(std::sync::atomic::Ordering::SeqCst) { return Err("The previous recording is still being finalized".into()); }
     if *is_recording {
-        return Ok(());
+        return if input_device.is_some() { Err("Stop the current recording before testing a microphone".into()) } else { Ok(()) };
     }
 
     // An online meeting also captures what the machine is playing, so remote
@@ -343,7 +356,7 @@ async fn start_recording(
             } else {
                 audio::CaptureMode::MicOnly
             },
-            input_device: Some(settings.audio_device.clone()),
+            input_device: input_device.clone().or_else(|| Some(settings.audio_device.clone())),
             system_device: Some(settings.system_audio_device.clone()),
         }
     };
@@ -361,6 +374,9 @@ async fn start_recording(
     }
 
     let mut rec = state.recorder.lock().map_err(|e| e.to_string())?;
+    if input_device.is_some() && rec.is_some() {
+        return Err("Stop the current capture before testing another microphone".into());
+    }
     if let Some(recorder) = rec.as_mut() {
         // Recorder already exists (kept alive by active dictation) — drop what
         // is buffered, and open the loopback stream if this meeting wants it.
@@ -390,17 +406,21 @@ async fn stop_recording(
     // Take audio + flip the is_recording flag inside a scope so all
     // MutexGuards are released before we hit any `.await` below — std
     // MutexGuard isn't `Send` and tauri commands require Send futures.
+    state.recording_finishing.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+        .map_err(|_| "A recording is already being finalized")?;
+    let _finishing = FinishingRecording(state.recording_finishing.clone());
     let audio_data = {
         let mut is_recording = state.is_recording.lock().map_err(|e| e.to_string())?;
         if !*is_recording {
             return Err("Not recording".to_string());
         }
 
+        *is_recording = false;
         let mut rec = state.recorder.lock().map_err(|e| e.to_string())?;
         let data = if is_dictating {
             // Dictation still using the recorder — just take the main buffer
             let recorder = rec.as_ref().ok_or("No recorder")?;
-            recorder.take_buffer()
+            recorder.take_final_buffer()
         } else {
             // No dictation — destroy recorder as before
             let mut recorder = rec.take().ok_or("No recorder")?;
@@ -411,8 +431,14 @@ async fn stop_recording(
         data
     };
 
+    let _worker = state.recording_worker.clone().lock_owned().await;
+    transcribe_recorded_audio(&app, &state, audio_data).await
+}
+
+async fn transcribe_recorded_audio(app: &tauri::AppHandle, state: &AppState, audio_data: Vec<f32>) -> Result<TranscriptionResult, String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
 
+    if audio_data.is_empty() { return Ok(TranscriptionResult { text: String::new(), original_text: None, repetition_warning: false, language: settings.language.clone(), duration_ms: 0 }); }
     let start = std::time::Instant::now();
     let mut text = if settings.remote_server_enabled {
         let (t, _lang) =
@@ -423,11 +449,15 @@ async fn stop_recording(
             let guard = state.transcriber.lock().map_err(|e| e.to_string())?;
             guard.as_ref().ok_or("Model not loaded")?.clone()
         };
-        transcriber
-            .transcribe(&audio_data, &settings.language)
-            .map_err(|e| e.to_string())?
+        let language = settings.language.clone();
+        tokio::task::spawn_blocking(move || transcriber.transcribe(&audio_data, &language).map_err(|e| e.to_string()))
+            .await.map_err(|e| e.to_string())??
     };
     let duration_ms = start.elapsed().as_millis() as u64;
+
+    let (cleaned, repetition_warning) = transcript::remove_repetition_loops(&text);
+    let original_text = repetition_warning.then(|| text.clone());
+    text = cleaned;
 
     // Apply dictionary corrections
     let dict = state.dictionary.lock().map_err(|e| e.to_string())?;
@@ -435,11 +465,39 @@ async fn stop_recording(
 
     Ok(TranscriptionResult {
         text,
-        original_text: None,
+        original_text,
+        repetition_warning,
         language: settings.language.clone(),
         duration_ms,
     })
 }
+
+/// Snapshot the mixed timeline without closing either live capture stream.
+#[tauri::command]
+async fn capture_recording_segment(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<TranscriptionResult, String> {
+    let _worker = state.recording_worker.clone().try_lock_owned().map_err(|_| "Previous segment is still processing; capture continues in the bounded buffer")?;
+    let audio_data = {
+        let recording = state.is_recording.lock().map_err(|e| e.to_string())?;
+        if !*recording { return Err("Not recording".into()); }
+        let recorder = state.recorder.lock().map_err(|e| e.to_string())?;
+        recorder.as_ref().ok_or("No recorder")?.take_buffer()
+    };
+    transcribe_recorded_audio(&app, &state, audio_data).await
+}
+
+#[derive(Serialize)]
+struct RecordingCaptureStatus { recording: bool, buffered_samples: usize, overflowed: bool, error: Option<String> }
+#[tauri::command]
+fn get_recording_capture_status(state: State<'_, AppState>) -> Result<RecordingCaptureStatus, String> {
+    let recording = *state.is_recording.lock().map_err(|e| e.to_string())?;
+    let recorder = state.recorder.lock().map_err(|e| e.to_string())?;
+    let (buffered_samples, overflowed) = recorder.as_ref().map(|r| r.buffer_status()).unwrap_or((0, false));
+    let error = recorder.as_ref().and_then(|r| r.capture_error());
+    Ok(RecordingCaptureStatus { recording, buffered_samples, overflowed, error })
+}
+
+struct FinishingRecording(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for FinishingRecording { fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::SeqCst); } }
 
 #[tauri::command]
 async fn get_recording_status(state: State<'_, AppState>) -> Result<bool, String> {
@@ -643,13 +701,18 @@ async fn stop_dictation_sync(
     };
     let duration_ms = start.elapsed().as_millis() as u64;
 
+    let (cleaned, repetition_warning) = transcript::remove_repetition_loops(&text);
+    let original_text = repetition_warning.then(|| text.clone());
+    text = cleaned;
+
     // Apply dictionary corrections
     let dict = state.dictionary.lock().map_err(|e| e.to_string())?;
     text = dict.apply_corrections(&text);
 
     Ok(TranscriptionResult {
         text,
-        original_text: None,
+        original_text,
+        repetition_warning,
         language: settings.language.clone(),
         duration_ms,
     })
@@ -764,17 +827,8 @@ async fn get_gpu_status(state: State<'_, AppState>) -> Result<GpuStatus, String>
     let settings = state.settings.lock().map_err(|e| e.to_string())?;
     let enabled = settings.use_gpu;
 
-    // Check if ggml-cuda.dll exists next to the whisper binary
-    let cuda_available = {
-        let transcriber = state.transcriber.lock().map_err(|e| e.to_string())?;
-        if let Some(t) = transcriber.as_ref() {
-            t.whisper_bin.parent()
-                .map(|dir| dir.join("ggml-cuda.dll").exists())
-                .unwrap_or(false)
-        } else {
-            false
-        }
-    };
+    let cuda_available = state.transcriber.lock().map_err(|e| e.to_string())?
+        .as_ref().is_some_and(|t| t.cuda_available());
 
     // Quick probe: run whisper-cli --help and check for CUDA device detection
     let (active, device_name) = if enabled && cuda_available {
@@ -832,13 +886,26 @@ async fn save_dictionary(
 }
 
 #[tauri::command]
+async fn add_aec_dictionary_terms(state: State<'_, AppState>) -> Result<dictionary::Dictionary, String> {
+    let mut dict = state.dictionary.lock().map_err(|e| e.to_string())?;
+    dict.add_aec_terms();
+    dictionary::save_dictionary(&dict).map_err(|e| e.to_string())?;
+    Ok(dict.clone())
+}
+
+#[tauri::command]
 async fn add_dictionary_word(
     state: State<'_, AppState>,
     word: String,
     replacement: Option<String>,
+    pronunciation: Option<String>,
 ) -> Result<(), String> {
     let mut dict = state.dictionary.lock().map_err(|e| e.to_string())?;
-    dict.add_word(word, replacement);
+    dict.add_word(word.clone(), replacement);
+    if let Some(spoken) = pronunciation {
+        if spoken.trim().is_empty() { dict.pronunciations.remove(&word); }
+        else { dict.pronunciations.insert(word, spoken.trim().to_owned()); }
+    }
     dictionary::save_dictionary(&dict).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -862,11 +929,16 @@ pub struct FileJobProgress {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct FileJobResult {
+    pub segments: Option<Vec<speech_core::subtitles::TimedSegment>>,
+    pub media_duration_ms: Option<u64>,
+    pub timing_warning: Option<String>,
     pub job_id: String,
     pub text: String,
     pub language: String,
     pub duration_ms: u64,
     pub error: Option<String>,
+    pub original_text: Option<String>,
+    pub repetition_warning: bool,
 }
 
 /// Start a file transcription as a background job. Returns immediately.
@@ -907,7 +979,7 @@ async fn start_file_job(
     }
 
     // Gather what we need without holding locks long
-    let (whisper_bin, model_path, language, use_gpu, dict) = {
+    let (transcriber, language, dict) = {
         let settings = state.settings.lock().map_err(|e| e.to_string())?;
         let transcriber_guard = state.transcriber.lock().map_err(|e| e.to_string())?;
         let t = transcriber_guard
@@ -915,47 +987,25 @@ async fn start_file_job(
             .ok_or("Model not loaded. Go to Models to load one.")?;
         let d = state.dictionary.lock().map_err(|e| e.to_string())?.clone();
         (
-            t.whisper_bin.clone(),
-            t.model_path.clone(),
+            t.clone(),
             settings.language.clone(),
-            settings.use_gpu,
             d,
         )
     };
 
-    // Whisper.cpp only reads WAV 16kHz mono. Convert other formats natively.
-    let actual_file = if file_path.to_lowercase().ends_with(".wav") {
-        file_path.clone()
-    } else {
-        let temp_wav = std::env::temp_dir()
-            .join(format!("oss_convert_{}.wav", &job_id));
-        let temp_path = temp_wav.to_string_lossy().to_string();
-        convert::to_wav_16k_mono(&file_path, &temp_path)?;
-        temp_path
-    };
-
-    let mut cmd = Command::new(&whisper_bin);
-    cmd.arg("-m").arg(&model_path);
+    // Every input is converted to a private 16 kHz WAV, which also supplies
+    // the real media duration for validating Whisper's segment offsets.
+    let conversion_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let actual_file = conversion_dir.path().join("converted.wav");
+    convert::to_wav_16k_mono(&file_path, actual_file.to_str().ok_or("Invalid audio path")?)?;
+    let media_duration_ms = speech_core::subtitles::wav_duration_ms(&actual_file)?;
+    let output_base = conversion_dir.path().join("transcript");
+    let mut cmd = Command::new(&transcriber.whisper_bin);
     cmd.arg("-f").arg(&actual_file);
-    cmd.arg("--no-timestamps");
-    if !use_gpu {
-        cmd.arg("--no-gpu");
-    }
-    cmd.arg("-t").arg("4");
-    // No --output-txt: we read from stdout, don't create files next to the input
+    transcriber.apply_timed_args(&mut cmd, &language);
+    cmd.args(["--output-json", "--output-file"]).arg(&output_base);
     cmd.stderr(Stdio::piped());
     cmd.stdout(Stdio::piped());
-
-    if !language.is_empty() && language != "auto" {
-        cmd.arg("-l").arg(&language);
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
     let mut child = cmd.spawn().map_err(|e| format!("Failed to start whisper: {}", e))?;
 
@@ -969,19 +1019,30 @@ async fn start_file_job(
     let file_jobs = state.file_jobs.clone();
     let job_id_clone = job_id.clone();
     let language_clone = language.clone();
-    let file_path_clone = file_path.clone();
-    let actual_file_clone = actual_file.clone();
-    let is_temp_file = actual_file != file_path;
 
     // Spawn a thread to read stderr for progress and wait for completion
     std::thread::spawn(move || {
         let start = std::time::Instant::now();
 
+        // Drain stdout concurrently. Long transcripts can fill the pipe and
+        // deadlock the child before it closes stderr or exits.
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let stdout_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut text = String::new();
+            BufReader::new(stdout).read_to_string(&mut text).map(|_| text)
+        });
+        let mut diagnostics = String::new();
         // Read stderr for progress lines: "whisper_full_with_state: progress = XX%"
         if let Some(stderr) = child.stderr.take() {
             let reader = BufReader::new(stderr);
             for line in reader.lines() {
                 if let Ok(line) = line {
+                    // Keep a bounded diagnostic tail without accumulating a
+                    // whole recording's logs in memory.
+                    if diagnostics.len() > 8192 { diagnostics.clear(); }
+                    diagnostics.push_str(&line);
+                    diagnostics.push('\n');
                     if let Some(pct) = parse_progress(&line) {
                         let _ = app.emit(
                             "file-job-progress",
@@ -996,6 +1057,7 @@ async fn start_file_job(
         }
 
         let status = child.wait();
+        let stdout_result = stdout_thread.join();
         let duration_ms = start.elapsed().as_millis() as u64;
 
         // Remove from active jobs
@@ -1003,48 +1065,33 @@ async fn start_file_job(
             jobs.remove(&job_id_clone);
         }
 
-        // Clean up temporary WAV conversion
-        if is_temp_file {
-            let _ = std::fs::remove_file(&actual_file_clone);
-        }
+        let timing = std::fs::read(output_base.with_extension("json")).map_err(|e| format!("Media timestamps unavailable: {e}"))
+            .and_then(|bytes| speech_core::subtitles::parse_whisper(&bytes, media_duration_ms, &dict));
+        let (segments, timing_warning) = match timing { Ok(segments) => (Some(segments), None), Err(error) => (None, Some(error)) };
+        drop(conversion_dir);
 
-        let (text, error) = match status {
-            Ok(exit) if exit.success() => {
-                // Read stdout
-                let mut text = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = stdout.read_to_string(&mut text);
-                }
-                let text = text.trim().to_string();
-
-                // Fallback: check for .txt output file
-                let txt_path = format!("{}.txt", file_path_clone);
-                let text = if text.is_empty() && std::path::Path::new(&txt_path).exists() {
-                    let file_text =
-                        std::fs::read_to_string(&txt_path).unwrap_or_default();
-                    let _ = std::fs::remove_file(&txt_path);
-                    file_text.trim().to_string()
-                } else {
-                    text
-                };
-
-                // Apply dictionary
-                let text = dict.apply_corrections(&text);
-                (text, None)
-            }
-            Ok(_) => (String::new(), Some("Whisper exited with error".to_string())),
-            Err(e) => (String::new(), Some(format!("Process error: {}", e))),
+        let (text, error) = match (status, stdout_result) {
+            (Ok(exit), Ok(Ok(text))) if exit.success() => (text.trim().to_owned(), None),
+            (Ok(exit), _) if !exit.success() => (String::new(), Some(format!("Whisper failed ({exit}): {diagnostics}"))),
+            (Err(e), _) => (String::new(), Some(format!("Process error: {e}"))),
+            _ => (String::new(), Some("Cannot read transcription output".into())),
         };
+        let text = speech_core::subtitles::plain_stdout(&text);
+        let (cleaned, repetition_warning) = transcript::remove_repetition_loops(&text);
+        let original_text = repetition_warning.then_some(text);
+        let text = dict.apply_corrections(&cleaned);
 
         let _ = app.emit(
             "file-job-done",
             FileJobResult {
+                segments, media_duration_ms: Some(media_duration_ms), timing_warning,
                 job_id: job_id_clone,
                 text,
                 language: language_clone,
                 duration_ms,
                 error,
+                original_text,
+                repetition_warning,
             },
         );
     });
@@ -1097,14 +1144,21 @@ fn start_remote_file_job(
             }
         };
 
+        let (cleaned, repetition_warning) = transcript::remove_repetition_loops(&text);
+        let original_text = repetition_warning.then_some(text);
+        let text = cleaned;
         let _ = app.emit(
             "file-job-done",
             FileJobResult {
+                segments: None, media_duration_ms: None,
+                timing_warning: Some("The configured remote service does not return media timestamps".into()),
                 job_id,
                 text,
                 language: lang_out,
                 duration_ms,
                 error,
+                original_text,
+                repetition_warning,
             },
         );
     });
@@ -1612,7 +1666,7 @@ fn poll_chunk_results(state: State<'_, AppState>) -> Result<Vec<(String, u32, St
     if !results.is_empty() {
         dbg_log!("[DEBUG] poll_chunk_results: returning {} results", results.len());
         for r in &results {
-            dbg_log!("[DEBUG]   chunk {} text='{}'", r.chunk_index.unwrap_or(99), &r.text[..r.text.len().min(50)]);
+            dbg_log!("[DEBUG] chunk {} completed ({} characters)", r.chunk_index.unwrap_or(99), r.text.chars().count());
         }
     }
     Ok(results.iter().map(|r| (
@@ -1669,6 +1723,7 @@ fn delete_speaker_profile(state: State<'_, AppState>, name: String) -> Result<()
 }
 
 pub fn run() {
+    transcriber::suppress_loader_dialogs();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .init();
 
@@ -1779,6 +1834,8 @@ pub fn run() {
             settings: Arc::new(Mutex::new(settings)),
             dictionary: Arc::new(Mutex::new(dictionary)),
             is_recording: Arc::new(Mutex::new(false)),
+            recording_finishing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recording_worker: Arc::new(tokio::sync::Mutex::new(())),
             is_dictating: Arc::new(Mutex::new(false)),
             file_jobs: Arc::new(Mutex::new(HashMap::new())),
             source_window: Arc::new(Mutex::new(0)),
@@ -1791,6 +1848,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_settings,
+            get_startup_file,
             save_settings,
             get_available_models,
             download_model,
@@ -1798,6 +1856,8 @@ pub fn run() {
             load_model,
             start_recording,
             stop_recording,
+            capture_recording_segment,
+            get_recording_capture_status,
             get_recording_status,
             start_dictation,
             stop_dictation,
@@ -1806,6 +1866,7 @@ pub fn run() {
             get_dictionary,
             save_dictionary,
             add_dictionary_word,
+            add_aec_dictionary_terms,
             remove_dictionary_word,
             start_file_job,
             cancel_file_job,
