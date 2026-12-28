@@ -6,22 +6,24 @@
   /* The UI is dark-only; this makes native controls (select popups,
      scrollbars) follow instead of using the light system theme. */
   color-scheme: dark;
-  --theme-sidebar-bg: #332d2d;
-  --theme-sidebar-hover: rgba(217, 119, 6, 0.1);
-  --theme-sidebar-active: rgba(217, 119, 6, 0.15);
-  --theme-border-light: rgba(217, 119, 6, 0.2);
-  --theme-text: #F5F0EB;
-  --theme-text-dim: rgba(245, 240, 235, 0.6);
-  --theme-text-muted: rgba(245, 240, 235, 0.5);
-  --theme-hover: rgba(217, 119, 6, 0.1);
-  --theme-active: #D97706;
-  --theme-active-border: #D97706;
-  --theme-input-bg: rgba(217, 119, 6, 0.05);
-  --theme-accent: #D97706;
-  --theme-accent-hover: #B45309;
-  --theme-bg: #3E3636;
-  --theme-bg-card: #4a4242;
-  --theme-bg-elevated: #4a4242;
+  --theme-sidebar-bg: #171412;
+  --theme-sidebar-hover: rgba(240, 140, 10, 0.1);
+  --theme-sidebar-active: rgba(240, 140, 10, 0.15);
+  --theme-border-light: rgba(240, 140, 10, 0.2);
+  --theme-text: #EDE4D8;
+  --theme-text-dim: rgba(237, 228, 216, 0.6);
+  --theme-text-muted: rgba(237, 228, 216, 0.5);
+  --theme-hover: rgba(240, 140, 10, 0.1);
+  --theme-active: #F08C0A;
+  --theme-active-border: #F08C0A;
+  --theme-input-bg: rgba(240, 140, 10, 0.05);
+  --theme-accent: #F08C0A;
+  --theme-accent-text: #1C1917;
+  --theme-accent-tint: #FFB547;
+  --theme-accent-hover: #FF9F1C;
+  --theme-bg: #1C1917;
+  --theme-bg-card: #262220;
+  --theme-bg-elevated: #262220;
 
   --success: #22c55e;
   --danger: #ef4444;
@@ -86,7 +88,7 @@ body {
   margin-left: 12px;
   font-size: 11px;
   font-weight: 500;
-  color: #D97706;
+  color: #FFB547;
   opacity: 0.4;
   pointer-events: none;
 }
@@ -142,7 +144,7 @@ body {
 }
 
 .titlebar-btn:hover {
-  background: rgba(217, 119, 6, 0.15);
+  background: rgba(240, 140, 10, 0.15);
   color: var(--theme-text);
 }
 
@@ -157,7 +159,7 @@ body {
 }
 
 .titlebar-feedback:hover {
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
 }
 
 .titlebar-btn-close:hover {
@@ -197,12 +199,12 @@ body {
 .sidebar-brand-icon {
   width: 32px;
   height: 32px;
-  background: rgba(217, 119, 6, 0.15);
+  background: rgba(240, 140, 10, 0.15);
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   flex-shrink: 0;
 }
 
@@ -268,12 +270,12 @@ body {
 
 .sidebar-item.active {
   background: var(--theme-sidebar-active);
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
 }
 
 .sidebar-item.active svg {
   opacity: 1;
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
 }
 
 .sidebar-divider {
@@ -329,7 +331,7 @@ body {
 }
 
 .sidebar-feedback:hover {
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
 }
 
 .sidebar-feedback svg {
@@ -353,7 +355,7 @@ body {
   justify-content: space-between;
   padding: 8px 16px;
   background: var(--theme-active);
-  color: white;
+  color: var(--theme-accent-text);
   font-size: 12px;
   font-weight: 500;
   flex-shrink: 0;
@@ -416,12 +418,12 @@ body {
 .empty-icon {
   width: 64px;
   height: 64px;
-  background: rgba(217, 119, 6, 0.1);
+  background: rgba(240, 140, 10, 0.1);
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
 }
 
 .empty-state h2 {
@@ -734,9 +736,9 @@ body {
 }
 
 .mic-status.info {
-  background: rgba(217, 119, 6, 0.1);
-  color: var(--theme-accent);
-  border: 1px solid rgba(217, 119, 6, 0.2);
+  background: rgba(240, 140, 10, 0.1);
+  color: var(--theme-accent-tint);
+  border: 1px solid rgba(240, 140, 10, 0.2);
 }
 
 /* ============================================
@@ -782,7 +784,7 @@ body {
 }
 
 .settings-tab.active {
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   border-bottom-color: var(--theme-accent);
 }
 
@@ -925,7 +927,7 @@ body {
   font: inherit;
   font-size: 11px;
   font-weight: 500;
-  color: #D97706;
+  color: #FFB547;
   cursor: pointer;
   text-decoration: underline;
 }
@@ -1054,7 +1056,7 @@ body {
   border-radius: 3px;
   font-family: "Segoe UI", monospace;
   font-size: 11px;
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   font-weight: 600;
 }
 
@@ -1187,7 +1189,7 @@ body {
 .status-msg {
   margin-top: 6px;
   font-size: 12px;
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   flex-shrink: 0;
 }
 
@@ -1301,9 +1303,9 @@ body {
 }
 
 .model-card.active {
-  border-color: rgba(217, 119, 6, 0.6);
-  background: rgba(217, 119, 6, 0.05);
-  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.2);
+  border-color: rgba(240, 140, 10, 0.6);
+  background: rgba(240, 140, 10, 0.05);
+  box-shadow: 0 0 0 1px rgba(240, 140, 10, 0.2);
 }
 
 .active-badge {
@@ -1312,8 +1314,8 @@ body {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  background: rgba(217, 119, 6, 0.15);
-  color: #D97706;
+  background: rgba(240, 140, 10, 0.15);
+  color: #FFB547;
   padding: 2px 6px;
   border-radius: 4px;
   vertical-align: middle;
@@ -1402,7 +1404,7 @@ body {
 .btn-primary {
   background: var(--theme-active);
   border-color: var(--theme-active-border);
-  color: white;
+  color: var(--theme-accent-text);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -1412,11 +1414,11 @@ body {
 .btn-secondary {
   background: transparent;
   border-color: var(--theme-accent);
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: rgba(217, 119, 6, 0.1);
+  background: rgba(240, 140, 10, 0.1);
 }
 
 .btn-danger {
@@ -1468,7 +1470,7 @@ option {
 
 optgroup {
   background: var(--theme-bg);
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   font-weight: 600;
   font-style: normal;
 }
@@ -1511,12 +1513,12 @@ optgroup {
 
 .file-drop-zone:hover {
   border-color: var(--theme-accent);
-  background: rgba(217, 119, 6, 0.03);
+  background: rgba(240, 140, 10, 0.03);
 }
 
 .file-drop-zone.drag-over {
   border-color: var(--theme-accent);
-  background: rgba(217, 119, 6, 0.08);
+  background: rgba(240, 140, 10, 0.08);
   border-style: solid;
 }
 
@@ -1536,7 +1538,7 @@ optgroup {
 }
 
 .file-drop-content svg {
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   opacity: 0.6;
 }
 
@@ -1572,7 +1574,7 @@ optgroup {
 }
 
 .file-summary-active {
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   font-weight: 500;
 }
 
@@ -1651,8 +1653,8 @@ optgroup {
 }
 
 .file-job-badge.transcribing {
-  background: rgba(217, 119, 6, 0.15);
-  color: var(--theme-accent);
+  background: rgba(240, 140, 10, 0.15);
+  color: var(--theme-accent-tint);
 }
 
 .file-job-badge.done {
@@ -1666,7 +1668,7 @@ optgroup {
 }
 
 .file-job-badge.cancelled {
-  background: rgba(245, 240, 235, 0.1);
+  background: rgba(237, 228, 216, 0.1);
   color: var(--theme-text-muted);
 }
 
@@ -1997,7 +1999,7 @@ optgroup {
 .meeting-segment-num {
   font-size: 10px;
   font-weight: 600;
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   min-width: 24px;
 }
 
@@ -2196,7 +2198,7 @@ optgroup {
 }
 
 .about-row a {
-  color: var(--theme-accent);
+  color: var(--theme-accent-tint);
   text-decoration: none;
 }
 
@@ -2428,8 +2430,8 @@ html:has(.dictation-overlay) #app {
   padding: 0;
   border: none;
   border-radius: 0;
-  background: #D97706;
-  color: #fff;
+  background: #F08C0A;
+  color: var(--theme-accent-text);
   overflow: hidden;
   display: inline-flex;
   align-items: center;
@@ -2443,12 +2445,12 @@ html:has(.dictation-overlay) #app {
    CTA rather than an already-assigned avatar. */
 .titlebar-avatar-signed-out {
   background: transparent;
-  color: #F5F0EB;
-  border: 1px solid rgba(245, 240, 235, 0.35);
+  color: #EDE4D8;
+  border: 1px solid rgba(237, 228, 216, 0.35);
 }
 .titlebar-avatar-signed-out:hover:not([disabled]) {
-  background: rgba(217, 119, 6, 0.2);
-  border-color: #D97706;
+  background: rgba(240, 140, 10, 0.2);
+  border-color: #F08C0A;
 }
 .titlebar-avatar-signed-out svg { display: block; }
 .titlebar-avatar-initial {
@@ -2468,8 +2470,8 @@ html:has(.dictation-overlay) #app {
   right: 0;
   top: calc(100% + 4px);
   width: 260px;
-  background: #4a4242;
-  border: 1px solid rgba(217, 119, 6, 0.3);
+  background: #262220;
+  border: 1px solid rgba(240, 140, 10, 0.3);
   border-radius: 0;
   padding: 0;
   z-index: 100;
@@ -2485,13 +2487,13 @@ html:has(.dictation-overlay) #app {
   padding: 14px 14px 12px;
 }
 .titlebar-auth-menu-signedout-title {
-  color: #F5F0EB;
+  color: #EDE4D8;
   font-size: 13px;
   font-weight: 600;
   margin-bottom: 6px;
 }
 .titlebar-auth-menu-signedout-body {
-  color: #F5F0EB;
+  color: #EDE4D8;
   opacity: 0.7;
   font-size: 11px;
   line-height: 1.45;
@@ -2501,9 +2503,9 @@ html:has(.dictation-overlay) #app {
   display: block;
   width: 100%;
   padding: 7px 12px;
-  background: #D97706;
+  background: #F08C0A;
   color: #1e1818;
-  border: 1px solid #D97706;
+  border: 1px solid #F08C0A;
   border-radius: 0;
   font-size: 12px;
   font-weight: 600;
@@ -2515,7 +2517,7 @@ html:has(.dictation-overlay) #app {
   display: block;
   text-align: center;
   font-size: 11px;
-  color: #D97706;
+  color: #FFB547;
   text-decoration: none;
   margin-top: 10px;
 }
@@ -2538,15 +2540,15 @@ html:has(.dictation-overlay) #app {
   align-items: center;
   gap: 10px;
   padding: 12px 12px 10px;
-  border-bottom: 1px solid rgba(217, 119, 6, 0.15);
+  border-bottom: 1px solid rgba(240, 140, 10, 0.15);
 }
 .titlebar-auth-menu-avatar {
   width: 36px;
   height: 36px;
   flex: none;
   border-radius: 50%;
-  background: rgba(217, 119, 6, 0.25);
-  color: #F5F0EB;
+  background: rgba(240, 140, 10, 0.25);
+  color: #EDE4D8;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2565,7 +2567,7 @@ html:has(.dictation-overlay) #app {
   flex: 1;
 }
 .titlebar-auth-menu-name {
-  color: #F5F0EB;
+  color: #EDE4D8;
   font-size: 13px;
   font-weight: 600;
   line-height: 1.25;
@@ -2574,7 +2576,7 @@ html:has(.dictation-overlay) #app {
   white-space: nowrap;
 }
 .titlebar-auth-menu-email {
-  color: #F5F0EB;
+  color: #EDE4D8;
   opacity: 0.6;
   font-size: 11px;
   line-height: 1.3;
@@ -2587,13 +2589,13 @@ html:has(.dictation-overlay) #app {
 /* Stats: big credit number + plan pill + resets */
 .titlebar-auth-menu-stats {
   padding: 12px 12px 10px;
-  border-bottom: 1px solid rgba(217, 119, 6, 0.15);
+  border-bottom: 1px solid rgba(240, 140, 10, 0.15);
 }
 .titlebar-auth-menu-credits {
   display: flex;
   align-items: baseline;
   gap: 6px;
-  color: #F5F0EB;
+  color: #EDE4D8;
 }
 .titlebar-auth-menu-credits-n {
   font-size: 22px;
@@ -2607,7 +2609,7 @@ html:has(.dictation-overlay) #app {
   text-transform: lowercase;
 }
 .titlebar-auth-menu-resets {
-  color: #F5F0EB;
+  color: #EDE4D8;
   opacity: 0.5;
   font-size: 10px;
   margin-top: 2px;
@@ -2626,20 +2628,20 @@ html:has(.dictation-overlay) #app {
   text-transform: uppercase;
   font-size: 9px;
   letter-spacing: 0.5px;
-  border: 1px solid rgba(217, 119, 6, 0.45);
-  background: rgba(217, 119, 6, 0.12);
-  color: #F5F0EB;
+  border: 1px solid rgba(240, 140, 10, 0.45);
+  background: rgba(240, 140, 10, 0.12);
+  color: #EDE4D8;
 }
 .titlebar-auth-menu-plan[data-tier="pro"],
 .titlebar-auth-menu-plan[data-tier="studio"] {
-  background: #D97706;
-  border-color: #D97706;
+  background: #F08C0A;
+  border-color: #F08C0A;
   color: #1e1818;
 }
 .titlebar-auth-menu-upgrade {
   font-size: 11px;
   font-weight: 500;
-  color: #D97706;
+  color: #FFB547;
   text-decoration: none;
 }
 .titlebar-auth-menu-upgrade:hover { text-decoration: underline; }
@@ -2652,20 +2654,20 @@ html:has(.dictation-overlay) #app {
   text-align: left;
   background: transparent;
   border: none;
-  color: #F5F0EB;
+  color: #EDE4D8;
   font-size: 12px;
   padding: 8px 10px;
   border-radius: 4px;
   text-decoration: none;
   box-sizing: border-box;
 }
-.titlebar-auth-menu-item:hover { background: rgba(217, 119, 6, 0.15); }
+.titlebar-auth-menu-item:hover { background: rgba(240, 140, 10, 0.15); }
 .titlebar-auth-error {
   position: absolute;
   right: 0;
   top: calc(100% + 4px);
   max-width: 320px;
-  background: #4a4242;
+  background: #262220;
   border: 1px solid rgba(239, 68, 68, 0.5);
   color: #fecaca;
   padding: 8px 10px;
