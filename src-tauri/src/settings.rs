@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default, skip_deserializing)]
+    pub managed_mode: bool,
     pub language: String,
     #[serde(default = "default_ui_language")]
     pub ui_language: String,
@@ -32,16 +34,20 @@ pub struct Settings {
 
     // Transcription
     #[serde(default = "default_incremental_interval_secs")]
+    #[serde(alias = "incremental_interval")]
     pub incremental_interval_secs: f32,
     #[serde(default = "default_max_workers")]
+    #[serde(alias = "max_parallel_workers")]
     pub max_workers: usize,
     #[serde(default)]
+    #[serde(alias = "auto_correction_llm")]
     pub auto_correct: bool,
     #[serde(default)]
     pub auto_correct_model: String,
 
     // Meeting
     #[serde(default = "default_meeting_save_dir")]
+    #[serde(alias = "meeting_save_directory")]
     pub meeting_save_dir: String,
     #[serde(default)]
     pub speaker_diarization: bool,
@@ -59,8 +65,10 @@ pub struct Settings {
     // toggle is a user choice.
     #[serde(default)]
     pub remote_server_enabled: bool,
+    #[serde(default)]
+    pub check_updates_enabled: bool,
 
-    // Text-to-Speech (Higgs Audio v3, local server)
+    // Local text-to-speech (Piper)
     #[serde(default)]
     pub tts_enabled: bool,
     #[serde(default)]
@@ -73,18 +81,41 @@ pub struct Settings {
     pub tts_allow_install: bool,
 }
 
+pub fn managed_mode() -> bool { std::env::var("OPENAEC_BEHEERD").as_deref() == Ok("1") }
+
+impl Settings {
+    pub fn apply_runtime_overrides(&mut self) {
+        self.apply_managed_options(managed_mode(), std::env::var("OPENAEC_TAAL").or_else(|_| std::env::var("OPENAEC_LANG")).ok().as_deref(), std::env::var("OPENAEC_THEME").ok().as_deref());
+    }
+    fn apply_managed_options(&mut self, enabled: bool, language: Option<&str>, theme: Option<&str>) {
+        self.managed_mode = enabled;
+        if !enabled { return; }
+        self.remote_server_enabled = false;
+        self.check_updates_enabled = false;
+        self.tts_allow_install = false;
+        if let Some(language) = language.filter(|v| matches!(*v, "nl"|"en"|"de"|"fr"|"es"|"tr"|"pt"|"it"|"pl"|"cs"|"da"|"sv"|"no"|"fi"|"el"|"hu"|"ro"|"uk"|"ru"|"zh"|"ja"|"ko"|"bg"|"hr"|"sk")) { self.ui_language = language.into(); self.language = language.into(); }
+        if let Some(theme) = theme.filter(|v| matches!(*v, "light"|"dark")) { self.theme = theme.into(); }
+    }
+    /// These modules currently have no connected processing pipeline.
+    pub fn disable_unavailable_features(&mut self) {
+        self.auto_correct = false;
+        self.speaker_diarization = false;
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         // Auto-detect bundled model
         let (model_name, model_path) = find_bundled_model();
 
-        Self {
+        let mut settings = Self {
+            managed_mode: false,
             language: "auto".to_string(),
             ui_language: "en".to_string(),
             model_name,
             model_path,
             use_gpu: true,
-            hotkey: "Ctrl+Super".to_string(),
+            hotkey: if cfg!(windows) { "Ctrl+Super" } else { "Ctrl+Shift+Space" }.to_string(),
             hotkey_mode: "hold".to_string(),
             auto_paste: true,
             auto_enter: false,
@@ -109,16 +140,19 @@ impl Default for Settings {
             sound_pack: "retro".to_string(),
             sound_volume: 0.7,
             remote_server_enabled: false,
+            check_updates_enabled: false,
             tts_enabled: false,
             tts_server_url: String::new(),
-            tts_voice: "chloe".to_string(),
+            tts_voice: "nl_NL-pim-medium".to_string(),
             tts_allow_install: false,
-        }
+        };
+        settings.apply_runtime_overrides();
+        settings
     }
 }
 
 fn default_tts_voice() -> String {
-    "chloe".to_string()
+    "nl_NL-pim-medium".to_string()
 }
 
 fn default_device() -> String {
@@ -195,6 +229,7 @@ fn find_bundled_model() -> (String, String) {
 /// Get all directories where models could be stored.
 fn get_model_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(directory) = std::env::var_os("OPENAEC_MODELS_DIR") { dirs.push(PathBuf::from(directory)); }
 
     // 1. Next to the executable (installed app)
     if let Ok(exe) = std::env::current_exe() {
@@ -291,6 +326,10 @@ pub fn load_settings() -> Result<Settings, Box<dyn std::error::Error>> {
         }
     }
 
+    if !cfg!(windows) && settings.hotkey == "Ctrl+Super" { settings.hotkey = "Ctrl+Shift+Space".into(); }
+    if settings.tts_voice.is_empty() || settings.tts_voice == "chloe" { settings.tts_voice = default_tts_voice(); }
+    settings.disable_unavailable_features();
+    settings.apply_runtime_overrides();
     Ok(settings)
 }
 
@@ -299,4 +338,42 @@ pub fn save_settings(settings: &Settings) -> Result<(), Box<dyn std::error::Erro
     let content = serde_json::to_string_pretty(settings)?;
     std::fs::write(path, content)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_frontend_keys_migrate_to_the_actual_backend_contract() {
+        let mut data = serde_json::to_value(Settings::default()).unwrap();
+        let object = data.as_object_mut().unwrap();
+        for (old, new, value) in [
+            ("incremental_interval", "incremental_interval_secs", serde_json::json!(4.0)),
+            ("max_parallel_workers", "max_workers", serde_json::json!(3)),
+            ("meeting_save_directory", "meeting_save_dir", serde_json::json!("custom-meetings")),
+            ("auto_correction_llm", "auto_correct", serde_json::json!(true)),
+        ] { object.remove(new); object.insert(old.into(), value); }
+        object.insert("speaker_diarization".into(), serde_json::json!(true));
+        let mut settings: Settings = serde_json::from_value(data).unwrap();
+        assert_eq!(settings.incremental_interval_secs, 4.0);
+        assert_eq!(settings.max_workers, 3);
+        assert_eq!(settings.meeting_save_dir, "custom-meetings");
+        assert!(settings.auto_correct);
+        settings.disable_unavailable_features();
+        assert!(!settings.auto_correct && !settings.speaker_diarization);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved.get("incremental_interval_secs").is_some());
+        assert!(saved.get("incremental_interval").is_none());
+    }
+    #[test]
+    fn managed_options_disable_account_uploads_updates_and_installation() {
+        let mut settings = Settings::default();
+        settings.remote_server_enabled=true; settings.check_updates_enabled=true; settings.tts_allow_install=true;
+        settings.apply_managed_options(true,Some("nl"),Some("light"));
+        assert!(settings.managed_mode);
+        assert!(!settings.remote_server_enabled && !settings.check_updates_enabled && !settings.tts_allow_install);
+        assert_eq!(settings.ui_language,"nl"); assert_eq!(settings.theme,"light");
+    }
+
 }

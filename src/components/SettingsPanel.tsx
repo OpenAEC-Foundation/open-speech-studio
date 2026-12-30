@@ -67,6 +67,7 @@ export default function SettingsPanel(props: SettingsPanelProps) {
   const [floatingIndicator, setFloatingIndicator] = createSignal(true);
   const [soundPack, setSoundPack] = createSignal("retro");
   const [soundVolume, setSoundVolume] = createSignal(80);
+  const [browserSpeechEnabled, setBrowserSpeechEnabled] = createSignal(false);
   const [remoteServerEnabled, setRemoteServerEnabled] = createSignal(false);
   const [speakerProfiles, setSpeakerProfiles] = createSignal<string[]>([]);
   const [showVoiceTraining, setShowVoiceTraining] = createSignal(false);
@@ -99,15 +100,16 @@ export default function SettingsPanel(props: SettingsPanelProps) {
       setFileSaveDir(props.settings.file_save_directory ?? "");
       setFileConfirmActions(props.settings.file_confirm_actions ?? true);
       setAudioFeedback(props.settings.audio_feedback ?? true);
-      setIncrementalInterval(props.settings.incremental_interval ?? 5);
-      setMaxParallelWorkers(props.settings.max_parallel_workers ?? 2);
-      setAutoCorrectionLlm(props.settings.auto_correction_llm ?? false);
-      setMeetingSaveDir(props.settings.meeting_save_directory ?? "");
+      setIncrementalInterval(props.settings.incremental_interval_secs ?? 5);
+      setMaxParallelWorkers(props.settings.max_workers ?? 2);
+      setAutoCorrectionLlm(props.settings.auto_correct ?? false);
+      setMeetingSaveDir(props.settings.meeting_save_dir ?? "");
       setSpeakerDiarization(props.settings.speaker_diarization ?? false);
       setFloatingIndicator(props.settings.floating_indicator ?? true);
       setSoundPack(props.settings.sound_pack ?? "retro");
       setSoundVolume(props.settings.sound_volume ?? 80);
       setRemoteServerEnabled(props.settings.remote_server_enabled ?? false);
+      setBrowserSpeechEnabled(props.settings.browser_speech_enabled ?? false);
       const parsed = parseHotkey(props.settings.hotkey || "Ctrl+Super");
       setKey1(parsed.key1);
       setKey2(parsed.key2);
@@ -187,7 +189,7 @@ export default function SettingsPanel(props: SettingsPanelProps) {
       {/* ── General ── */}
       <div class="settings-tab-content" style={{ display: tab() === "general" ? "block" : "none" }}>
         <div class="settings-section">
-          <div class="setting-row">
+          <div class="setting-row" style={{display: props.settings?.managed_mode ? "none" : undefined}}>
             <label>{t("settings.remoteServerEnabled")}</label>
             <div class="toggle-group">
               <label
@@ -222,11 +224,8 @@ export default function SettingsPanel(props: SettingsPanelProps) {
                         try {
                           const u = await auth.login();
                           setAuthUser(u);
-                          // After a fresh sign-in, turn the toggle on so the
-                          // user doesn't have to click it a second time —
-                          // that's why they clicked Sign in in the first place.
-                          setRemoteServerEnabled(true);
-                          autoSave({ remote_server_enabled: true });
+                          // Signing in does not consent to uploading audio.
+                          // The user must explicitly enable the server toggle.
                         } catch (_) {
                           // user dismissed the browser flow; stay signed-out
                         }
@@ -242,6 +241,17 @@ export default function SettingsPanel(props: SettingsPanelProps) {
             </div>
           </div>
 
+          <Show when={!(window as any).__TAURI_INTERNALS__}>
+            <div class="setting-row">
+              <label>{t("settings.browserSpeech")}</label>
+              <div class="toggle-group">
+                <label class="toggle"><input type="checkbox" checked={browserSpeechEnabled()} onChange={e => { setBrowserSpeechEnabled(e.target.checked); autoSave({ browser_speech_enabled: e.target.checked }); }} /><span class="toggle-slider" /></label>
+                <span class="setting-hint">{t("settings.browserSpeechHint")}</span>
+              </div>
+            </div>
+          </Show>
+
+          <div class="setting-row"><label>{t("settings.theme")}</label><select value={props.settings?.theme || "dark"} onChange={e=>autoSave({theme:e.target.value})}><option value="dark">{t("settings.dark")}</option><option value="light">{t("settings.light")}</option></select></div>
           <div class="setting-row">
             <label>{t("settings.uiLanguage")}</label>
             <select
@@ -400,7 +410,7 @@ export default function SettingsPanel(props: SettingsPanelProps) {
                 type="range"
                 min="1" max="60" step="1"
                 value={incrementalInterval()}
-                onInput={(e) => { const v = parseInt(e.target.value, 10); setIncrementalInterval(v); autoSave({ incremental_interval: v }); }}
+                onInput={(e) => { const v = parseInt(e.target.value, 10); setIncrementalInterval(v); autoSave({ incremental_interval_secs: v }); }}
               />
               <span class="range-value">{incrementalInterval()}s</span>
             </div>
@@ -411,7 +421,7 @@ export default function SettingsPanel(props: SettingsPanelProps) {
             <label>{t("settings.maxParallelWorkers")}</label>
             <select
               value={maxParallelWorkers()}
-              onChange={(e) => { const v = parseInt(e.target.value, 10); setMaxParallelWorkers(v); autoSave({ max_parallel_workers: v }); }}
+              onChange={(e) => { const v = parseInt(e.target.value, 10); setMaxParallelWorkers(v); autoSave({ max_workers: v }); }}
             >
               <option value="1">1</option>
               <option value="2">2</option>
@@ -426,12 +436,13 @@ export default function SettingsPanel(props: SettingsPanelProps) {
               <label class="toggle">
                 <input
                   type="checkbox"
-                  checked={autoCorrectionLlm()}
-                  onChange={(e) => { setAutoCorrectionLlm(e.target.checked); autoSave({ auto_correction_llm: e.target.checked }); }}
+                  checked={false}
+                  disabled
+                  onChange={(e) => { setAutoCorrectionLlm(e.target.checked); autoSave({ auto_correct: e.target.checked }); }}
                 />
                 <span class="toggle-slider" />
               </label>
-              <span class="setting-hint">{t("settings.autoCorrectionLlmHint")}</span>
+              <span class="setting-hint">{t("settings.autoCorrectionUnavailable")}</span>
             </div>
           </div>
         </div>
@@ -562,7 +573,7 @@ export default function SettingsPanel(props: SettingsPanelProps) {
                     const dir = await open({ directory: true });
                     if (dir) {
                       setMeetingSaveDir(dir as string);
-                      autoSave({ meeting_save_directory: dir as string });
+                      autoSave({ meeting_save_dir: dir as string });
                     }
                   } catch (_) {}
                 }}
@@ -579,12 +590,13 @@ export default function SettingsPanel(props: SettingsPanelProps) {
               <label class="toggle">
                 <input
                   type="checkbox"
-                  checked={speakerDiarization()}
+                  checked={false}
+                  disabled
                   onChange={(e) => { setSpeakerDiarization(e.target.checked); autoSave({ speaker_diarization: e.target.checked }); }}
                 />
                 <span class="toggle-slider" />
               </label>
-              <span class="setting-hint">{t("settings.speakerDiarizationHint")}</span>
+              <span class="setting-hint">{t("settings.speakerUnavailable")}</span>
             </div>
           </div>
 
@@ -632,7 +644,8 @@ export default function SettingsPanel(props: SettingsPanelProps) {
             <button
               class="btn btn-small"
               style={{ "margin-top": "8px" }}
-              onClick={() => setShowVoiceTraining(true)}
+              disabled
+              title={t("settings.speakerUnavailable")}
             >
               {t("settings.speakerNewProfile")}
             </button>

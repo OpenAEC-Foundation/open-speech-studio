@@ -1,3 +1,6 @@
+import { recordUsage } from "../lib/usageStats";
+import { subtitleText, type TimedSegment } from "../lib/subtitles";
+import TranscriptWarning from "./TranscriptWarning";
 import { createSignal, onMount, onCleanup, Show, For } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { api, type TranscriptionResult, type ModelInfo } from "../lib/api";
@@ -5,10 +8,7 @@ import { useI18n } from "../lib/i18n";
 
 const isTauri = !!(window as any).__TAURI_INTERNALS__;
 
-const AUDIO_EXTENSIONS = [
-  "wav", "mp3", "flac", "ogg", "m4a", "wma", "aac", "opus", "webm",
-  "mp4", "mkv", "avi", "mov", "wmv", "flv", "ts",
-];
+const AUDIO_EXTENSIONS = ["wav", "mp3", "flac", "m4a", "aac", "mp4", "mov"];
 
 type JobStatus = "transcribing" | "done" | "error" | "cancelled";
 
@@ -21,6 +21,10 @@ interface FileJob {
   text: string;
   language: string;
   durationMs: number;
+  originalText?: string;
+  segments?: TimedSegment[] | null;
+  mediaDurationMs?: number | null;
+  timingWarning?: string | null;
   error: string;
   startedAt: number;
   elapsed: number;
@@ -46,7 +50,7 @@ function formatDuration(ms: number): string {
   return `${m}m ${s % 60}s`;
 }
 
-export default function FileTranscriber() {
+export default function FileTranscriber(props: { initialFilePath?: string | null; onInitialFileHandled?: () => void } = {}) {
   const { t } = useI18n();
   const [jobs, setJobs] = createStore<FileJob[]>([]);
   const [dragOver, setDragOver] = createSignal(false);
@@ -66,6 +70,7 @@ export default function FileTranscriber() {
       setModels(m);
       const settings = await api.getSettings();
       setActiveModel(settings.model_name || "");
+      if (props.initialFilePath) { const path = props.initialFilePath; props.onInitialFileHandled?.(); void addFile(path); }
     } catch (_) {}
 
     if (!isTauri) return;
@@ -117,6 +122,10 @@ export default function FileTranscriber() {
         language: string;
         duration_ms: number;
         error: string | null;
+        original_text?: string;
+        segments?: TimedSegment[] | null;
+        media_duration_ms?: number | null;
+        timing_warning?: string | null;
       }>("file-job-done", (event) => {
         const p = event.payload;
         let finishedJob: FileJob | undefined;
@@ -131,6 +140,10 @@ export default function FileTranscriber() {
               } else {
                 job.status = "done";
                 job.text = p.text;
+                job.originalText = p.original_text;
+                job.segments = p.segments;
+                job.mediaDurationMs = p.media_duration_ms;
+                job.timingWarning = p.timing_warning;
                 job.language = p.language;
                 job.durationMs = p.duration_ms;
                 job.progress = 100;
@@ -140,6 +153,7 @@ export default function FileTranscriber() {
             }
           })
         );
+        if (finishedJob?.status === "done") recordUsage(finishedJob.text, finishedJob.mediaDurationMs || 0, finishedJob.durationMs);
         // Auto-save if enabled
         if (finishedJob && finishedJob.status === "done" && finishedJob.text) {
           autoSaveResult(finishedJob);
@@ -282,27 +296,16 @@ export default function FileTranscriber() {
     setTimeout(() => setStatusMsg(""), 2000);
   };
 
-  const exportTxt = async (job: FileJob) => {
-    const baseName = job.filename.replace(/\.[^.]+$/, "");
-    if (isTauri) {
-      try {
+  const exportJob = async (job: FileJob, format: "txt" | "srt" | "vtt" = "txt") => {
+    try {
+      const output = format === "txt" ? job.text : subtitleText(job.segments, format, job.mediaDurationMs);
+      const baseName = job.filename.replace(/\.[^.]+$/, "");
+      if (isTauri) {
         const { save } = await import("@tauri-apps/plugin-dialog");
-        const path = await save({
-          defaultPath: `${baseName}-transcript.txt`,
-          filters: [{ name: t("fileTranscriber.textFiles"), extensions: ["txt"] }],
-        });
-        if (path) {
-          const { invoke } = await import("@tauri-apps/api/core");
-          await invoke("save_text_file", { path, content: job.text });
-          setStatusMsg(t("fileTranscriber.exported"));
-          setTimeout(() => setStatusMsg(""), 2000);
-        }
-      } catch (e) {
-        downloadBlob(job.text, `${baseName}-transcript.txt`);
-      }
-    } else {
-      downloadBlob(job.text, `${baseName}-transcript.txt`);
-    }
+        const path = await save({ defaultPath: `${baseName}-transcript.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
+        if (path) { const { invoke } = await import("@tauri-apps/api/core"); await invoke("save_text_file", { path, content: output }); setStatusMsg(t("fileTranscriber.exported")); }
+      } else { downloadBlob(output, `${baseName}-transcript.${format}`); }
+    } catch (error) { setStatusMsg(String(error)); }
   };
 
   const downloadBlob = (text: string, filename: string) => {
@@ -451,6 +454,8 @@ export default function FileTranscriber() {
                 </div>
               </Show>
 
+              <TranscriptWarning originalText={job.originalText} />
+
               {/* Error text */}
               <Show when={job.status === "error"}>
                 <div class="file-job-error">{job.error}</div>
@@ -471,9 +476,11 @@ export default function FileTranscriber() {
                   <button class="btn btn-small" onClick={() => copyResult(job.text)}>
                     {t("transcription.copy")}
                   </button>
-                  <button class="btn btn-small" onClick={() => exportTxt(job)}>
+                  <button class="btn btn-small" onClick={() => exportJob(job)}>
                     {t("fileTranscriber.exportTxt")}
                   </button>
+                  <button class="btn btn-small" disabled={!job.segments?.length} title={job.segments?.length ? "SRT" : t("fileTranscriber.noTimings")} onClick={() => exportJob(job, "srt")}>SRT</button>
+                  <button class="btn btn-small" disabled={!job.segments?.length} title={job.segments?.length ? "VTT" : t("fileTranscriber.noTimings")} onClick={() => exportJob(job, "vtt")}>VTT</button>
                 </Show>
                 <Show when={job.status !== "transcribing"}>
                   <button class="btn btn-small" onClick={() => removeJob(job.id)}>
@@ -499,6 +506,7 @@ export default function FileTranscriber() {
                 </div>
                 <button class="file-modal-close" onClick={() => setPreviewJob(null)}>&#x2715;</button>
               </div>
+              <Show when={!job().segments?.length}><p class="setting-hint">{job().timingWarning || t("fileTranscriber.noTimings")}</p></Show>
               <textarea
                 class="file-modal-text"
                 readOnly
@@ -508,9 +516,11 @@ export default function FileTranscriber() {
                 <button class="btn btn-primary btn-small" onClick={() => { copyResult(job().text); }}>
                   {t("transcription.copy")}
                 </button>
-                <button class="btn btn-small" onClick={() => exportTxt(job())}>
+                <button class="btn btn-small" onClick={() => exportJob(job())}>
                   {t("fileTranscriber.exportTxt")}
                 </button>
+                <button class="btn btn-small" disabled={!job().segments?.length} title={t("fileTranscriber.noTimings")} onClick={() => exportJob(job(), "srt")}>SRT</button>
+                <button class="btn btn-small" disabled={!job().segments?.length} title={t("fileTranscriber.noTimings")} onClick={() => exportJob(job(), "vtt")}>VTT</button>
                 <button class="btn btn-small" onClick={() => setPreviewJob(null)}>
                   {t("fileTranscriber.closePreview")}
                 </button>

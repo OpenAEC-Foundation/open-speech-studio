@@ -35,6 +35,7 @@ jobs:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
           restore-keys: npm-${{ runner.os }}-
+      - run: node scripts/version.mjs --check
       - run: npm ci
       - run: npm run build
 
@@ -53,6 +54,7 @@ jobs:
           all='[
             {"group":"windows","platform":"windows-latest","rust-target":"x86_64-pc-windows-msvc","label":"Windows"},
             {"group":"linux","platform":"ubuntu-22.04","rust-target":"x86_64-unknown-linux-gnu","label":"Linux","args":"--verbose --bundles deb,rpm,appimage"},
+            {"group":"linux","platform":"ubuntu-24.04-arm","rust-target":"aarch64-unknown-linux-gnu","label":"Linux-ARM64","args":"--verbose --bundles deb,appimage"},
             {"group":"macos","platform":"macos-latest","rust-target":"aarch64-apple-darwin","label":"macOS-ARM","args":"--bundles app,dmg","whisper-arch":"arm64","whisper-metal":"ON"},
             {"group":"macos","platform":"macos-15-intel","rust-target":"x86_64-apple-darwin","label":"macOS-Intel","args":"--bundles app,dmg","whisper-arch":"x86_64","whisper-metal":"OFF"}
           ]'
@@ -123,6 +125,11 @@ jobs:
         shell: bash
         run: mkdir -p bin
 
+      - name: Build and test independent Windows CPU backend
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/build-whisper-cpu.ps1
+
       # Linux/macOS: one self-contained whisper-cli per target, named with the
       # target triple so Tauri bundles it as a sidecar next to the app binary
       # (see src-tauri/tauri.linux.conf.json and tauri.macos.conf.json). On
@@ -158,47 +165,44 @@ jobs:
           chmod +x bin/whisper-cli-${{ matrix.rust-target }}
           rm -rf _whisper_build
 
-      # With a Developer ID certificate in the repository secrets the app is
-      # signed and (if the notarization secrets are there too) notarized.
-      # Without them it is ad-hoc signed, which Apple Silicon needs to run it
-      # at all, but Gatekeeper will still warn on first launch.
-      - name: Configure macOS signing
+      # Same shared API-key contract as pending PR #30. No ad-hoc fallback.
+      - name: Prepare required Apple signing and notarization
         if: runner.os == 'macOS'
         shell: bash
         env:
-          CERT: ${{ secrets.APPLE_CERTIFICATE }}
-          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          NOTARY_ID: ${{ secrets.APPLE_ID }}
-          NOTARY_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          NOTARY_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
-          if [ -n "$CERT" ] && [ -n "$CERT_PASSWORD" ]; then
-            echo "Signing with Developer ID certificate"
-            echo "APPLE_CERTIFICATE=$CERT" >> "$GITHUB_ENV"
-            echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PASSWORD" >> "$GITHUB_ENV"
-            if [ -n "$IDENTITY" ]; then
-              echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-            fi
-            if [ -n "$NOTARY_ID" ] && [ -n "$NOTARY_PASSWORD" ] && [ -n "$NOTARY_TEAM" ]; then
-              echo "Notarization enabled"
-              echo "APPLE_ID=$NOTARY_ID" >> "$GITHUB_ENV"
-              echo "APPLE_PASSWORD=$NOTARY_PASSWORD" >> "$GITHUB_ENV"
-              echo "APPLE_TEAM_ID=$NOTARY_TEAM" >> "$GITHUB_ENV"
-            else
-              echo "::warning::Notarization secrets missing - app is signed but not notarized"
-            fi
-          else
-            echo "::warning::No Apple certificate configured - using ad-hoc signature"
-            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-          fi
+          set -euo pipefail
+          for speech_key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_KEY_CONTENT APPLE_API_KEY APPLE_API_ISSUER; do
+            if [ -z "${!speech_key}" ]; then echo "::error::Required signing secret is missing: $speech_key"; exit 1; fi
+          done
+          umask 077
+          printf '%s' "$APPLE_API_KEY_CONTENT" > "$RUNNER_TEMP/speech-apple-api-key.p8"
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY_PATH: ${{ runner.os == 'macOS' && format('{0}/speech-apple-api-key.p8', runner.temp) || '' }}
         with:
           args: --target ${{ matrix.rust-target }} ${{ matrix.args || '' }}
+
+      - name: Remove Apple notarization key
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/speech-apple-api-key.p8"
 
       # ── Verify macOS bundle ────────────────────────────────
       - name: Verify macOS bundle
@@ -218,6 +222,8 @@ jobs:
           fi
           /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=2 "$APP"
+          spctl --assess --type execute --verbose=4 "$APP"
+          xcrun stapler validate "$APP"
           codesign -d --entitlements - "$APP"
           curl -fsSL -o "$RUNNER_TEMP/jfk.wav" https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.3/samples/jfk.wav
           "$WHISPER" -ng -m "$APP/Contents/Resources/models/ggml-small.bin" -f "$RUNNER_TEMP/jfk.wav" -nt | tee "$RUNNER_TEMP/out.txt"
@@ -230,7 +236,8 @@ jobs:
         run: |
           set -euo pipefail
           BUNDLE="src-tauri/target/${{ matrix.rust-target }}/release/bundle"
-          ls -la "$BUNDLE"/deb/*.deb "$BUNDLE"/rpm/*.rpm "$BUNDLE"/appimage/*.AppImage
+          ls -la "$BUNDLE"/deb/*.deb "$BUNDLE"/appimage/*.AppImage
+          find "$BUNDLE" -name '*.rpm' -print
           dpkg-deb -x "$BUNDLE"/deb/*.deb "$RUNNER_TEMP/deb"
           WHISPER="$RUNNER_TEMP/deb/usr/bin/whisper-cli"
           MODEL=$(find "$RUNNER_TEMP/deb/usr/lib" -name ggml-small.bin | head -1)
@@ -299,6 +306,17 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Verify Windows installer signatures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $speechInstallers = Get-ChildItem "src-tauri/target/${{ matrix.rust-target }}/release/bundle" -Recurse -File | Where-Object { $_.Extension -in '.msi', '.exe' }
+          if (-not $speechInstallers) { throw 'No installers found for signature verification' }
+          foreach ($speechInstaller in $speechInstallers) {
+            $speechSignature = Get-AuthenticodeSignature $speechInstaller.FullName
+            if ($speechSignature.Status -ne 'Valid') { throw "Invalid installer signature: $($speechInstaller.Name) ($($speechSignature.Status))" }
+          }
+
       # ── Upload artifacts ───────────────────────────────────
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
@@ -315,16 +333,71 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  headless:
+    needs: [check, plan]
+    name: Headless – ${{ matrix.label }}
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+      - uses: swatinem/rust-cache@v2.9.1
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p open-speech-server -p speech-ffi --target ${{ matrix.rust-target }}
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      - name: Sign Windows native SDK
+        if: runner.os == 'Windows'
+        uses: azure/trusted-signing-action@v1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.AZURE_CERTIFICATE_PROFILE_NAME }}
+          files-folder: target/${{ matrix.rust-target }}/release
+          files-folder-filter: exe,dll
+          files-folder-depth: 1
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Package server (runtimes and models installed separately)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.rust-target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          mkdir -p headless-package
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; else ext=; fi
+          cp "target/$TARGET/release/open-speech-server$ext" headless-package/
+          if [ "$RUNNER_OS" = Windows ]; then lib=speech_studio.dll; elif [ "$RUNNER_OS" = macOS ]; then lib=libspeech_studio.dylib; else lib=libspeech_studio.so; fi
+          cp "target/$TARGET/release/$lib" crates/speech-ffi/include/speech_studio.h headless-package/
+          cp LICENSE docs/headless.md docs/native-sdk.md docs/privacy.md headless-package/
+          tar -czf "open-speech-server-$LABEL.tar.gz" -C headless-package .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: open-speech-server-${{ matrix.label }}
+          path: open-speech-server-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   # ── 3. Publish draft release ──────────────────────────────
   # Creates a DRAFT so the operator can review/edit notes before going
   # public. Only runs for tag pushes, not manual dispatch.
   publish:
     name: Publish Release
-    needs: build
+    needs: [build, headless]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Download all artifacts
@@ -341,7 +414,23 @@ jobs:
           find artifacts -name '*.AppImage' -exec cp {} release/ \;
           find artifacts -name '*.deb' -exec cp {} release/ \;
           find artifacts -name '*.rpm' -exec cp {} release/ \;
+          find artifacts -name 'open-speech-server-*.tar.gz' -exec cp {} release/ \;
           ls -la release/
+
+      - uses: sigstore/cosign-installer@v3
+      - name: Create and sign release checksums
+        run: |
+          python3 - <<'PYCODE'
+          import hashlib, pathlib
+          folder=pathlib.Path('release')
+          entries=[hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name for p in sorted(folder.iterdir()) if p.is_file()]
+          (folder/'SHA256SUMS').write_text('\n'.join(entries)+'\n')
+          PYCODE
+          cosign sign-blob --yes --bundle release/SHA256SUMS.sigstore.json release/SHA256SUMS
+          cosign verify-blob --bundle release/SHA256SUMS.sigstore.json --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com release/SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release/*
 
       - name: Publish release
         uses: softprops/action-gh-release@v3
@@ -356,4 +445,5 @@ jobs:
             - **Windows:** `.exe` (NSIS installer) / `.msi`
             - **Linux:** `.AppImage` / `.deb` / `.rpm`
             - **macOS:** `.dmg` (`aarch64` for Apple Silicon, `x64` for Intel)
+            - **Headless/MCP:** `open-speech-server-*.tar.gz` (install Whisper/Piper and models separately; see the included guide)
           files: release/*
